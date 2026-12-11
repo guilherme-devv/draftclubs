@@ -235,6 +235,15 @@ addCols('match_player_stats', [['archetype_id', 'INTEGER']]);
 addCols('club_members', [['archetype_id', 'INTEGER']]);
 // v3: elenco descoberto pelo crawler de adversários
 addCols('clubs', [['roster_synced_at', 'INTEGER'], ['discovered', 'INTEGER NOT NULL DEFAULT 0']]);
+// v4: push + modo jogo + PSN
+db.exec(`CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()))`);
+addCols('clubs', [['live_until', 'INTEGER'], ['live_by_user_id', 'INTEGER'], ['live_polled_at', 'INTEGER']]);
+addCols('users', [['psn_code', 'TEXT'], ['psn_verified', 'INTEGER NOT NULL DEFAULT 0'], ['psn_online_id', 'TEXT'],
+  ['psn_account_id', 'TEXT'], ['psn_avatar', 'TEXT'], ['psn_checked_at', 'INTEGER'], ['notify_matches', 'INTEGER NOT NULL DEFAULT 1']]);
 // backfill do arquétipo a partir do JSON bruto arquivado (uma vez)
 if (db.prepare('SELECT 1 FROM match_player_stats WHERE archetype_id IS NULL LIMIT 1').get()) {
   const upd = db.prepare('UPDATE match_player_stats SET archetype_id=? WHERE match_id=? AND ea_club_id=? AND gamertag=?');

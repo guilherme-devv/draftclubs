@@ -116,6 +116,8 @@ export const ea = {
   members: (platform, id, o) => eaGet('members/stats', { platform: P(platform), clubId: id }, 2 * 60e3, o),
   career: (platform, id) => eaGet('members/career/stats', { platform: P(platform), clubId: id }, 2 * 60e3),
   matches: (platform, id, matchType) => eaGet('clubs/matches', { platform: P(platform), clubIds: id, matchType, maxResultCount: 10 }, 2 * 60e3),
+  // modo jogo: cache curto e outra assinatura de cache (maxResultCount=5)
+  matchesLive: (platform, id, matchType) => eaGet('clubs/matches', { platform: P(platform), clubIds: id, matchType, maxResultCount: 5 }, 40e3),
   playoffs: (platform, id) => eaGet('club/playoffAchievements', { platform: P(platform), clubId: id }, 30 * 60e3),
 };
 

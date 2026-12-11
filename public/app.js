@@ -28,6 +28,34 @@ function buildHtml(u, member) {
     ${ps.length ? `<div class="chips wrap" style="margin-top:10px">${ps.map((p) => `<span class="chip ${p.endsWith('+') ? 'plus' : 'on'}" style="cursor:default">${esc(p)}</span>`).join('')}</div>` : ''}
   </div>`;
 }
+// ---------- push ----------
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+function b64ToU8(b64) {
+  const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+async function currentSub() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function enablePush() {
+  if (!pushSupported()) throw new Error(isIOS() && !isStandalone() ? 'No iPhone: toque em Compartilhar → "Adicionar à Tela de Início" e abra o app por lá.' : 'Este navegador não suporta notificações.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Permissão de notificação negada. Libere nas configurações do navegador.');
+  const reg = await navigator.serviceWorker.ready;
+  const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(S.status.push.key) });
+  await api('/push/subscribe', { method: 'POST', body: sub.toJSON() });
+}
+async function disablePush() {
+  const sub = await currentSub();
+  if (sub) { await api('/push/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } }).catch(() => {}); await sub.unsubscribe(); }
+}
+const psnBadge = (u) => (u?.psnVerified ? '<span class="badge psn" title="PSN ID verificada">PS ✓</span>' : '');
+const timeHM = (ts) => new Date(ts * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 const PLAT = { 'common-gen5': 'PS5 · Xbox Series · PC', nx: 'Switch' };
 
 // ---------- utils ----------
@@ -427,6 +455,11 @@ async function viewClub(id, q) {
         ${d.captain ? `<div class="small mut" style="margin-top:4px">Capitão: ${esc(d.captain.gamertag || d.captain.name || '')}</div>` : ''}</div>
       <button class="btn ghost" id="fav" aria-label="Favoritar" style="font-size:24px">${d.favorite ? '★' : '☆'}</button></div>
     <div class="sync" id="sync">${syncLine(d)}</div>
+    ${d.live ? `<div class="card live"><div class="row"><span class="rec"></span><div class="grow"><b>Modo jogo ativo</b>
+        <div class="small mut">${d.live.by ? `ligado por ${esc(d.live.by)} · ` : ''}checando a EA a cada 90 s até ${timeHM(d.live.until)}. Quando o jogo acabar, chega o placar e as notas no celular.</div></div>
+        ${d.canLive ? '<button class="btn sec sm" id="live-off">Parar</button>' : ''}</div></div>`
+      : d.canLive ? '<button class="btn block" id="live-on" style="margin:4px 0 10px">🎮 Estamos jogando agora</button>' : ''}
+    <div id="presence"></div>
     ${!linkedMe ? `<button class="btn sec sm" id="mine" style="margin:4px 0 10px">Este é meu clube</button>` : ''}
     <div class="seg">${[['geral', 'Visão geral'], ['elenco', 'Elenco'], ['partidas', 'Partidas'], ['vagas', `Vagas${d.posts.length ? ` (${d.posts.length})` : ''}`]]
       .map(([k, t]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${t}</button>`).join('')}</div>
@@ -440,6 +473,14 @@ async function viewClub(id, q) {
     loadMe();
   };
   $('#mine')?.addEventListener('click', () => linkSheet(d));
+  $('#live-on')?.addEventListener('click', async () => {
+    const r = await tryApi(`/clubs/${id}/live`, { method: 'POST', body: { on: true } });
+    toast(r.called ? `Modo jogo ligado · ${r.called} aparelho(s) do time avisado(s)` : 'Modo jogo ligado por 3 h');
+    if (pushSupported() && Notification.permission !== 'granted') enablePush().catch((e) => toast(e.message, true));
+    render();
+  });
+  $('#live-off')?.addEventListener('click', async () => { await tryApi(`/clubs/${id}/live`, { method: 'POST', body: { on: false } }); render(); });
+  loadPresence(id);
   bindSync(id, d);
   const tb = $('#tb');
   if (tab === 'geral') {
@@ -490,6 +531,16 @@ async function viewClub(id, q) {
     $('#np')?.addEventListener('click', () => postForm());
     bindPostItems(tb);
   }
+}
+async function loadPresence(clubId) {
+  if (!S.status?.psn?.ok) return;
+  const r = await api(`/clubs/${clubId}/presence`).catch(() => null);
+  const box = $('#presence');
+  if (!r?.available || !r.players.length || !box) return;
+  const on = r.players.filter((p) => p.online);
+  box.innerHTML = `<div class="card small"><b>Na PSN agora</b> <span class="mut">(${on.length} de ${r.players.length} verificados)</span>
+    <div class="list" style="margin-top:8px">${r.players.map((p) => `<div class="row"><span class="odot ${p.online ? 'on' : ''}"></span>
+      <b>${esc(p.gamertag)}</b><span class="mut ellipsis">${!p.visible ? 'presença privada' : p.online ? `Online${p.platform ? ` no ${esc(p.platform)}` : ''}${p.game ? ` · ${esc(p.game)}` : ''}` : `Offline${p.lastOnline ? ` · visto ${ago(Date.parse(p.lastOnline) / 1000)}` : ''}`}</span></div>`).join('')}</div></div>`;
 }
 function syncLine(d) {
   const c = d.club;
@@ -544,7 +595,8 @@ async function viewPlayer(clubId, tag) {
     <div class="row" style="margin-bottom:10px"><a href="/clube/${clubId}" data-link class="row small mut">${crest(d.club.crest, d.club.name, 'sm')} ${esc(d.club.name)} ›</a></div>
     <div class="card" style="background:linear-gradient(160deg,#1b3a30,#131f1c)">
       <div class="row">${posTag(p.pos)}<div class="grow"><h1 style="margin:0">${esc(p.gamertag)}</h1>
-        <div class="small mut">${esc(p.proName || '')}${p.overall ? ` · OVR ${p.overall}` : ''}${u ? ' · <span class="badge ok">vinculado</span>' : ''}</div></div>
+        <div class="small mut">${esc(p.proName || '')}${p.overall ? ` · OVR ${p.overall}` : ''}${u ? ' · <span class="badge ok">vinculado</span>' : ''} ${psnBadge(u)}</div></div>
+        ${u?.psnAvatar ? `<img src="${esc(u.psnAvatar)}" alt="" class="avatar">` : ''}
         <div class="center"><b style="font-size:30px;color:var(--acc)">${fmt1(p.rating)}</b><div class="small mut">nota média</div></div></div>
       ${u ? `<div class="small" style="margin-top:8px"><span class="pill-status ${u.marketStatus}">● ${STATUS[u.marketStatus]}</span>
         ${u.positions.length ? ` · ${u.positions.join(' / ')}` : ''}${u.availFrom ? ` · ${u.availDays.map((x) => DAYS[x]).join(' ')} ${u.availFrom}–${u.availTo}` : ''}${u.hasMic ? ' · 🎙️' : ''}</div>` : ''}
@@ -587,7 +639,7 @@ function inviteSheet(target) {
 async function viewUser(id) {
   const d = await api(`/users/${id}`);
   const u = d.user;
-  view.innerHTML = `<div class="card"><div class="row">${posTag(u.positions[0])}<div class="grow"><h1 style="margin:0">${esc(u.gamertag || u.name)}</h1>
+  view.innerHTML = `<div class="card"><div class="row">${u.psnAvatar ? `<img src="${esc(u.psnAvatar)}" alt="" class="avatar">` : posTag(u.positions[0])}<div class="grow"><h1 style="margin:0">${esc(u.gamertag || u.name)} ${psnBadge(u)}</h1>
       <div class="small mut">${esc(CAT().consoles[u.console] || PLAT[u.platform] || '')}${u.name && u.name !== u.gamertag ? ` · ${esc(u.name)}` : ''}${u.region ? ` · ${esc(u.region)}` : ''}</div></div></div>
     <p class="small"><span class="pill-status ${u.marketStatus}">● ${STATUS[u.marketStatus]}</span>${u.positions.length ? ` · ${u.positions.join(' / ')}` : ''}${u.hasMic ? ' · 🎙️ tem mic' : ''}</p>
     ${u.availFrom ? `<p class="small">🕘 ${u.availDays.map((x) => DAYS[x]).join(' ')} ${u.availFrom}–${u.availTo}</p>` : ''}
@@ -719,6 +771,12 @@ async function viewProfile() {
         <button class="btn ghost sm" id="unlink" style="margin-top:6px">Desvincular clube</button></div>`
       : `<div class="card"><b>Vincule sua gamertag</b><p class="small mut">Busque seu clube e toque em “Este é meu clube” para puxar seus números.</p><a class="btn sm" href="/buscar" data-link>Buscar meu clube</a></div>`}
     ${inbox ? inboxHtml(inbox) : ''}
+    <h2>Notificações</h2>
+    <div class="card" id="notif"><span class="spin"></span></div>
+    ${S.status?.psn?.configured || u.psnVerified ? `<h2>PSN</h2><div class="card" id="psn">${u.psnVerified
+      ? `<div class="row">${u.psnAvatar ? `<img src="${esc(u.psnAvatar)}" class="avatar" alt="">` : ''}<div class="grow"><b>${esc(u.gamertag)}</b> ${psnBadge(u)}<div class="small mut">PSN ID verificada: seu vínculo com o clube é aprovado na hora e o elenco vê quando você está online.</div></div></div>`
+      : `<b>Verifique sua PSN ID</b><p class="small mut">Prova que a PSN <b>${esc(u.gamertag || '(preencha abaixo)')}</b> é sua: selo PS ✓, avatar oficial, vínculo com o clube aprovado na hora e status online para o elenco.</p>
+         <div id="psn-step">${u.psnCode ? psnStep(u.psnCode) : '<button class="btn sm" id="psn-start">Gerar código</button>'}</div>`}</div>` : ''}
     <h2 class="row">Meu jogador ${u.profileComplete ? '<span class="done">Perfil completo ✓</span>' : '<span class="small mut">complete para aparecer melhor nas buscas</span>'}</h2>
     <form id="pf" class="card">
       <div class="g g2">
@@ -755,7 +813,8 @@ async function viewProfile() {
       <label class="row small" style="margin-bottom:14px"><input type="checkbox" name="hasMic" style="width:auto;min-height:0" ${u.hasMic ? 'checked' : ''}> Tenho microfone</label>
       <button class="btn block">Salvar perfil</button>
     </form>
-    ${u.isAdmin ? '<h2>Métricas (admin)</h2><div id="kpis" class="kpis">' + skel(2) + '</div>' : ''}
+    ${u.isAdmin ? `<h2>Métricas (admin)</h2><div id="kpis" class="kpis">${skel(2)}</div>
+      <h2>Integração PSN (admin)</h2><div class="card small" id="psnadm"><span class="spin"></span></div>` : ''}
     <button class="btn sec block" id="logout" style="margin-top:18px">Sair</button>
     ${legal}`;
   $$('[data-build]').forEach((b) => b.onclick = () => {
@@ -787,15 +846,65 @@ async function viewProfile() {
     await tryApi('/me/link', { method: 'DELETE' }); await loadMe(); render();
   });
   bindInbox(inbox);
+  bindNotif(u);
+  bindPsn();
   if (u.isAdmin) {
     const k = await api('/admin/kpis').catch(() => null);
     if (k) $('#kpis').innerHTML = [
       ['Clubes salvos', k.clubsSaved], ['Clubes favoritados', k.clubsFavorited], ['Partidas no histórico', k.matchesStored], ['Usuários', k.users],
       ['Ativação (perfil completo)', pct(k.activation * 100)], ['WAU', k.wau], ['Cards na semana', k.sharesWeek], ['Viralidade (WAU que compartilhou)', pct(k.viralRate * 100)],
       ['Conexões em 30 dias', k.connectionsMonth], ['Retenção D30', k.retentionD30 == null ? '–' : pct(k.retentionD30 * 100)],
-      ['Chamadas à EA (desde o boot)', k.ea.requests], ['Último erro EA', k.ea.lastError || '—']].map(([t, v]) => `<div class="stat"><b style="font-size:16px">${esc(v)}</b><span>${t}</span></div>`).join('');
+      ['Chamadas à EA (desde o boot)', k.ea.requests], ['Último erro EA', k.ea.lastError || '—'], ['Aparelhos com push', k.pushDevices], ['Clubes em modo jogo', k.liveClubs],
+      ['Elencos descobertos', k.crawler.discoveredClubs], ['Jogadores indexados', k.crawler.playersIndexed]].map(([t, v]) => `<div class="stat"><b style="font-size:16px">${esc(v)}</b><span>${t}</span></div>`).join('');
+    const ps = k.psn;
+    $('#psnadm').innerHTML = `<p>Status: ${ps.ok ? '<b style="color:var(--win)">conectado</b>' : ps.configured ? '<b style="color:var(--draw)">com erro</b>' : '<b>não configurado</b>'}
+      ${ps.refreshExpiresAt ? ` · token vale até ${new Date(ps.refreshExpiresAt).toLocaleDateString('pt-BR')}` : ''}${ps.lastError ? `<br><span class="mut">Último erro: ${esc(ps.lastError)}</span>` : ''}</p>
+      <ol class="mut" style="padding-left:18px;margin:6px 0"><li>Entre na conta PSN robô em <b>playstation.com</b> (no navegador).</li>
+      <li>Na mesma aba, abra <b>ca.account.sony.com/api/v1/ssocookie</b> e copie o valor de <b>npsso</b>.</li><li>Cole aqui. Vale ~2 meses; o app renova sozinho até lá.</li></ol>
+      <div class="row"><input id="npsso" placeholder="npsso (64 caracteres)" autocomplete="off"><button class="btn sm" id="npsso-save">Salvar</button></div>
+      <p class="mut">Use uma conta secundária: a integração não é oficial da Sony. Para o status online aparecer, os jogadores precisam ser amigos dessa conta ou ter presença pública.</p>`;
+    $('#npsso-save').onclick = async () => { await tryApi('/admin/psn', { method: 'POST', body: { npsso: $('#npsso').value } }); toast('PSN conectada!'); await loadStatus(); render(); };
   }
   refreshInboxDot();
+}
+function psnStep(code) {
+  return `<ol class="small" style="padding-left:18px;margin:6px 0">
+    <li>No PS5 ou no app PlayStation: Perfil → Editar perfil → <b>Sobre mim</b>.</li>
+    <li>Cole o código <b class="code">${esc(code)}</b> em qualquer parte do texto e salve.</li>
+    <li>Volte aqui e toque em Conferir. Depois pode apagar o código da PSN.</li></ol>
+    <div class="row"><button class="btn sec sm" id="psn-copy">Copiar código</button><button class="btn sm" id="psn-check">Conferir</button></div>`;
+}
+function bindPsn() {
+  const wire = () => {
+    $('#psn-copy')?.addEventListener('click', () => { navigator.clipboard?.writeText($('.code').textContent); toast('Código copiado'); });
+    $('#psn-check')?.addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      try { const r = await tryApi('/me/psn/check', { method: 'POST' }); toast(`PSN ${r.onlineId} verificada!`); await loadMe(); render(); }
+      finally { e.target.disabled = false; }
+    });
+  };
+  $('#psn-start')?.addEventListener('click', async () => {
+    const r = await tryApi('/me/psn/start', { method: 'POST' });
+    $('#psn-step').innerHTML = psnStep(r.code); wire();
+  });
+  wire();
+}
+async function bindNotif(u) {
+  const box = $('#notif');
+  const sub = await currentSub().catch(() => null);
+  const on = !!sub && Notification.permission === 'granted';
+  box.innerHTML = `
+    <div class="row"><div class="grow"><b>Neste aparelho</b><div class="small mut">${on ? 'Ativadas ✓' : !pushSupported() && isIOS() && !isStandalone() ? 'No iPhone: Compartilhar → “Adicionar à Tela de Início” e abra o app por lá.' : 'Desativadas'}</div></div>
+      ${pushSupported() ? `<button class="btn ${on ? 'sec' : ''} sm" id="push-tg">${on ? 'Desativar' : 'Ativar'}</button>` : ''}</div>
+    <label class="row small" style="margin-top:10px"><input type="checkbox" id="nm" style="width:auto;min-height:0" ${u.notifyMatches ? 'checked' : ''}>
+      Placar e notas quando terminar um jogo do meu clube ou de um clube favorito</label>
+    ${on ? '<button class="btn ghost sm" id="push-test" style="margin-top:6px">Enviar teste</button>' : ''}`;
+  $('#push-tg')?.addEventListener('click', async () => {
+    try { on ? await disablePush() : await enablePush(); toast(on ? 'Notificações desativadas' : 'Notificações ativadas!'); } catch (e) { toast(e.message, true); }
+    bindNotif(u);
+  });
+  $('#nm').onchange = (e) => api('/me/notify', { method: 'POST', body: { on: e.target.checked } }).then(() => toast('Preferência salva'));
+  $('#push-test')?.addEventListener('click', () => tryApi('/push/test', { method: 'POST' }).then(() => toast('Teste enviado')));
 }
 const contactLinks = (c) => !c ? '' : `<div class="contact">${c.gamertag ? `<a>🎮 ${esc(c.gamertag)}</a>` : ''}
   ${c.discord ? `<a href="#" data-copy="${esc(c.discord)}">💬 Discord: ${esc(c.discord)}</a>` : ''}

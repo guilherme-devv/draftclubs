@@ -4,7 +4,16 @@
   "private": true,
   "type": "module",
   "description": "Estatísticas, comparador e mercado da bola para o modo Clubs (projeto independente, sem afiliação com a EA).",
-  "engines": { "node": ">=24" },
-  "scripts": { "start": "node src/server.js", "dev": "DATA_DIR=./data node --watch src/server.js" },
-  "dependencies": { "express": "^5.1.0" }
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "DATA_DIR=./data node --watch src/server.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "psn-api": "^2.18.1",
+    "web-push": "^4.0.0"
+  }
 }

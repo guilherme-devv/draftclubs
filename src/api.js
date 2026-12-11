@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db, one, all, run, DATA_DIR } from './db.js';
 import { ea, eaState, eaAvailable, EaError, EDITION, PLATFORMS, int, num, cleanName } from './ea.js';
-import { syncClub, openClub, maybeBackgroundSync, isSyncing, outcome, COOLDOWN_MS, crawlState } from './sync.js';
+import { syncClub, openClub, maybeBackgroundSync, isSyncing, outcome, COOLDOWN_MS, crawlState, LIVE_MAX, LIVE_HOURS } from './sync.js';
+import { vapidPublicKey, sendToUsers } from './push.js';
+import { psnState, configureNpsso, lookupProfile, presence, PsnError } from './psn.js';
+import crypto from 'node:crypto';
 import { hashPw, checkPw, createSession, destroySession, requireUser, loginLimiter } from './auth.js';
 import { CHIPS, chipOf, codesOf, radar } from './positions.js';
 import { ARCHETYPES, BUILD_PRESETS, ATTRS, CONSOLES, CONSOLE_LABEL, PLAYSTYLES, PLAYSTYLE_SET } from './catalog.js';
@@ -46,6 +49,8 @@ function publicUser(u, { contacts = false } = {}) {
     console: u.console, buildName: u.build_name, ovr: u.ovr, heightCm: u.height_cm, weightKg: u.weight_kg,
     attrs: json(u.attrs, {}), archetypeId: u.archetype_id, playstyles: json(u.playstyles, []),
   };
+  o.psnVerified = !!(u.psn_verified && u.psn_online_id && u.gamertag && u.psn_online_id.toLowerCase() === u.gamertag.toLowerCase());
+  o.psnAvatar = o.psnVerified ? u.psn_avatar : null;
   o.profileComplete = !!(u.gamertag && o.positions.length && u.build_name && Object.keys(o.attrs).length === ATTRS.length && (u.discord || u.whatsapp));
   if (contacts) Object.assign(o, { discord: u.discord, whatsapp: u.whatsapp });
   return o;
@@ -79,6 +84,8 @@ api.get('/status', (_req, res) => {
     clubs: one('SELECT COUNT(*) n FROM clubs').n,
     matches: one('SELECT COUNT(*) n FROM matches').n,
     chips: CHIPS,
+    psn: { configured: psnState.configured, ok: psnState.ok },
+    push: { key: vapidPublicKey },
     catalog: { archetypes: ARCHETYPES, buildPresets: BUILD_PRESETS, attrs: ATTRS, consoles: CONSOLE_LABEL, playstyles: PLAYSTYLES },
   });
 });
@@ -88,7 +95,7 @@ api.get('/me', (req, res) => {
   const u = req.user;
   const club = u.club_id ? one('SELECT * FROM clubs WHERE id=?', u.club_id) : null;
   res.json({
-    user: { ...publicUser(u, { contacts: true }), email: u.email, isAdmin: !!u.is_admin, isCaptain: !!(club && club.captain_user_id === u.id) },
+    user: { ...publicUser(u, { contacts: true }), notifyMatches: !!u.notify_matches, psnCode: u.psn_code, email: u.email, isAdmin: !!u.is_admin, isCaptain: !!(club && club.captain_user_id === u.id) },
     club: clubCard(club),
     favorites: all('SELECT c.* FROM favorites f JOIN clubs c ON c.id=f.club_id WHERE f.user_id=? ORDER BY f.created_at DESC', u.id).map(clubCard),
   });
@@ -200,6 +207,8 @@ api.get('/clubs/:id', (req, res) => {
     captain: captain ? { id: captain.id, name: captain.name, gamertag: captain.gamertag } : null,
     favorite: !!(req.user && one('SELECT 1 FROM favorites WHERE user_id=? AND club_id=?', req.user.id, club.id)),
     isCaptain: isCaptain(req.user, club),
+    live: club.live_until > Date.now() / 1000 ? { until: club.live_until, by: one('SELECT gamertag FROM users WHERE id=?', club.live_by_user_id)?.gamertag || null } : null,
+    canLive: !!(req.user && req.user.club_id === club.id && req.user.club_link_status === 'verified'),
     posts,
   });
 });
@@ -392,9 +401,10 @@ api.post('/me/link', requireUser, (req, res) => {
   const taken = one("SELECT id FROM users WHERE club_id=? AND gamertag=? COLLATE NOCASE AND club_link_status='verified' AND id<>?", club.id, m.gamertag, req.user.id);
   if (taken) return bad(res, 'Essa gamertag já foi vinculada por outra conta. Fale com o capitão do clube.');
   const becomeCaptain = !club.captain_user_id;
+  const psnOk = !!(req.user.psn_verified && req.user.psn_online_id && req.user.psn_online_id.toLowerCase() === m.gamertag.toLowerCase());
   if (req.user.club_id && req.user.club_id !== club.id) run('UPDATE clubs SET captain_user_id=NULL WHERE id=? AND captain_user_id=?', req.user.club_id, req.user.id);
   run('UPDATE users SET club_id=?, gamertag=?, platform=?, club_link_status=? WHERE id=?',
-    club.id, m.gamertag, club.platform, becomeCaptain ? 'verified' : 'pending', req.user.id);
+    club.id, m.gamertag, club.platform, becomeCaptain || psnOk ? 'verified' : 'pending', req.user.id);
   if (becomeCaptain) run('UPDATE clubs SET captain_user_id=? WHERE id=?', req.user.id, club.id);
   // primeira posição sugerida a partir do jogo
   const chip = chipOf(m.pro_pos, m.favorite_position);
@@ -402,7 +412,7 @@ api.post('/me/link', requireUser, (req, res) => {
   run('INSERT OR IGNORE INTO favorites (user_id, club_id) VALUES (?,?)', req.user.id, club.id);
   // convites que chegaram para a gamertag antes do cadastro
   run('UPDATE invites SET to_user_id=? WHERE to_user_id IS NULL AND to_gamertag=? COLLATE NOCASE', req.user.id, m.gamertag);
-  res.json({ ok: true, captain: becomeCaptain, status: becomeCaptain ? 'verified' : 'pending' });
+  res.json({ ok: true, captain: becomeCaptain, psn: psnOk, status: becomeCaptain || psnOk ? 'verified' : 'pending' });
 });
 api.delete('/me/link', requireUser, (req, res) => {
   run('UPDATE clubs SET captain_user_id=NULL WHERE captain_user_id=?', req.user.id);
@@ -576,6 +586,100 @@ api.get('/crest/:asset', wrap(async (req, res) => {
   res.type('png').sendFile(file);
 }));
 
+// ---------- push ----------
+api.post('/push/subscribe', requireUser, (req, res) => {
+  const { endpoint, keys } = req.body || {};
+  if (!/^https:\/\//.test(endpoint || '') || !keys?.p256dh || !keys?.auth) return bad(res, 'Inscrição inválida.');
+  run(`INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?,?,?,?)
+       ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth`,
+    req.user.id, String(endpoint).slice(0, 1000), String(keys.p256dh).slice(0, 200), String(keys.auth).slice(0, 100));
+  res.json({ ok: true });
+});
+api.delete('/push/subscribe', requireUser, (req, res) => {
+  run('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?', req.user.id, String(req.body?.endpoint || ''));
+  res.json({ ok: true });
+});
+api.post('/push/test', requireUser, wrap(async (req, res) => {
+  const n = await sendToUsers([req.user.id], { title: '🔔 Notificações ligadas', body: 'Você vai receber o placar e as notas quando o jogo acabar.', url: '/' });
+  if (!n) return bad(res, 'Nenhum aparelho inscrito. Ative as notificações neste aparelho primeiro.');
+  res.json({ ok: true, sent: n });
+}));
+api.post('/me/notify', requireUser, (req, res) => {
+  run('UPDATE users SET notify_matches=? WHERE id=?', req.body?.on ? 1 : 0, req.user.id);
+  res.json({ ok: true });
+});
+
+// ---------- modo jogo ----------
+api.post('/clubs/:id/live', requireUser, wrap(async (req, res) => {
+  const club = clubOr404(req, res); if (!club) return;
+  if (req.user.club_id !== club.id || req.user.club_link_status !== 'verified') return bad(res, 'Só membros verificados do clube ativam o modo jogo.', 403);
+  const now = Math.floor(Date.now() / 1000);
+  if (!req.body?.on) {
+    run('UPDATE clubs SET live_until=NULL WHERE id=?', club.id);
+    return res.json({ ok: true, live: null });
+  }
+  const wasLive = club.live_until > now;
+  if (!wasLive && one('SELECT COUNT(*) n FROM clubs WHERE live_until > ?', now).n >= LIVE_MAX) {
+    return bad(res, `Muitos clubes em modo jogo agora (limite ${LIVE_MAX}). Tente em alguns minutos; o app segue atualizando a cada 20 min.`, 429);
+  }
+  run('UPDATE clubs SET live_until=?, live_by_user_id=?, live_polled_at=NULL WHERE id=?', now + LIVE_HOURS * 3600, req.user.id, club.id);
+  let called = 0;
+  if (!wasLive) {
+    const mates = all("SELECT id FROM users WHERE club_id=? AND club_link_status='verified' AND notify_matches=1 AND id<>?", club.id, req.user.id).map((u) => u.id);
+    called = await sendToUsers(mates, { title: `🎮 ${club.name}: bora jogar!`, body: `${req.user.gamertag || req.user.name} chamou o time — estamos jogando agora.`, url: `/clube/${club.id}`, tag: `live-${club.id}` });
+  }
+  res.json({ ok: true, live: { until: now + LIVE_HOURS * 3600 }, called });
+}));
+
+// ---------- PSN ----------
+const psnErr = (res, e) => (e instanceof PsnError ? bad(res, e.message, e.code === 'off' || e.code === 'expired' ? 503 : e.code === 'notfound' ? 404 : 502) : Promise.reject(e));
+api.post('/me/psn/start', requireUser, (req, res) => {
+  if (!psnState.configured) return bad(res, 'Integração PSN ainda não configurada pelo administrador.', 503);
+  if (!req.user.gamertag) return bad(res, 'Preencha sua PSN ID no perfil primeiro.');
+  const code = req.user.psn_code || `PCH-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  run('UPDATE users SET psn_code=? WHERE id=?', code, req.user.id);
+  res.json({ code });
+});
+const psnChecks = new Map();
+api.post('/me/psn/check', requireUser, wrap(async (req, res) => {
+  const u = req.user;
+  if (!u.psn_code) return bad(res, 'Gere o código primeiro.');
+  const last = psnChecks.get(u.id) || 0;
+  if (Date.now() - last < 20e3) return bad(res, 'Aguarde alguns segundos antes de conferir de novo.', 429);
+  psnChecks.set(u.id, Date.now());
+  let p;
+  try { p = await lookupProfile(u.gamertag); } catch (e) { return psnErr(res, e); }
+  if (!p.aboutMe.toUpperCase().includes(u.psn_code)) {
+    return bad(res, `Não achei ${u.psn_code} no "Sobre mim" da PSN ${p.onlineId}. Salve no console/app da PlayStation e tente de novo (pode levar 1 min).`);
+  }
+  const owner = one('SELECT id FROM users WHERE psn_account_id=? AND psn_verified=1 AND id<>?', p.accountId, u.id);
+  if (owner) run('UPDATE users SET psn_verified=0 WHERE id=?', owner.id); // a PSN é de quem provou por último
+  run('UPDATE users SET psn_verified=1, psn_online_id=?, gamertag=?, psn_account_id=?, psn_avatar=?, psn_checked_at=unixepoch(), psn_code=NULL WHERE id=?',
+    p.onlineId, p.onlineId, p.accountId, p.avatar, u.id);
+  // vínculo pendente com essa mesma gamertag vira verificado
+  if (u.club_id && u.club_link_status === 'pending') {
+    const m = one('SELECT 1 FROM club_members WHERE club_id=? AND gamertag=? COLLATE NOCASE', u.club_id, p.onlineId);
+    if (m) run("UPDATE users SET club_link_status='verified' WHERE id=?", u.id);
+  }
+  res.json({ ok: true, onlineId: p.onlineId, avatar: p.avatar });
+}));
+api.get('/clubs/:id/presence', wrap(async (req, res) => {
+  if (!psnState.ok) return res.json({ available: false, players: [] });
+  const users = all("SELECT gamertag, psn_account_id FROM users WHERE club_id=? AND club_link_status='verified' AND psn_verified=1 AND psn_account_id IS NOT NULL LIMIT 15", req.params.id);
+  const players = [];
+  for (const u of users) {
+    try { players.push({ gamertag: u.gamertag, ...(await presence(u.psn_account_id)) }); } catch { break; }
+  }
+  res.json({ available: true, players });
+}));
+api.post('/admin/psn', requireUser, wrap(async (req, res) => {
+  if (!req.user.is_admin) return bad(res, 'Sem permissão.', 403);
+  const npsso = String(req.body?.npsso || '').trim();
+  if (!/^[A-Za-z0-9]{40,100}$/.test(npsso)) return bad(res, 'Cole só o valor do npsso (64 caracteres).');
+  try { await configureNpsso(npsso); } catch (e) { return psnErr(res, e); }
+  res.json({ ok: true });
+}));
+
 // ---------- admin / KPIs ----------
 api.get('/admin/kpis', requireUser, (req, res) => {
   if (!req.user.is_admin) return bad(res, 'Sem permissão.', 403);
@@ -595,6 +699,9 @@ api.get('/admin/kpis', requireUser, (req, res) => {
     connectionsMonth: one(`SELECT (SELECT COUNT(*) FROM applications WHERE created_at > ${month}) + (SELECT COUNT(*) FROM invites WHERE created_at > ${month}) n`).n,
     retentionD30: d30.n ? (d30.back || 0) / d30.n : null,
     ea: eaState,
+    psn: psnState,
+    pushDevices: one('SELECT COUNT(*) n FROM push_subscriptions').n,
+    liveClubs: one('SELECT COUNT(*) n FROM clubs WHERE live_until > unixepoch()').n,
     crawler: { ...crawlState, discoveredClubs: one('SELECT COUNT(*) n FROM clubs WHERE discovered=1').n, playersIndexed: one('SELECT COUNT(*) n FROM club_members WHERE active=1').n },
   });
 });

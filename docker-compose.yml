@@ -6,6 +6,9 @@ services:
     environment:
       - ADMIN_EMAILS=${ADMIN_EMAILS:-}
       - EA_EDITION=${EA_EDITION:-fc27}
+      - PSN_NPSSO=${PSN_NPSSO:-}
+      - LIVE_MAX=${LIVE_MAX:-8}
+      - CRAWL_BUDGET=${CRAWL_BUDGET:-15}
     volumes:
       - dados:/data
     ports:

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db, one, all, run, tx, refreshMemberArchetypes } from './db.js';
+import { sendToUsers } from './push.js';
 import { ea, EDITION, EaError, eaAvailable, eaBusy, int, num, cleanName } from './ea.js';
 
 export const COOLDOWN_MS = 3 * 60e3;          // atualização manual: 1 a cada 3 min por clube
@@ -55,8 +56,9 @@ function saveMembers(club, members, career) {
       assists=excluded.assists, rating=excluded.rating, shot_rate=excluded.shot_rate, passes_made=excluded.passes_made,
       pass_rate=excluded.pass_rate, tackles_made=excluded.tackles_made, tackle_rate=excluded.tackle_rate,
       clean_sheets_gk=excluded.clean_sheets_gk, clean_sheets_def=excluded.clean_sheets_def, motm=excluded.motm,
-      red_cards=excluded.red_cards, career_games=excluded.career_games, career_goals=excluded.career_goals,
-      career_assists=excluded.career_assists, career_motm=excluded.career_motm, career_rating=excluded.career_rating,
+      red_cards=excluded.red_cards, career_games=COALESCE(excluded.career_games, career_games),
+      career_goals=COALESCE(excluded.career_goals, career_goals), career_assists=COALESCE(excluded.career_assists, career_assists),
+      career_motm=COALESCE(excluded.career_motm, career_motm), career_rating=COALESCE(excluded.career_rating, career_rating),
       active=1, updated_at=excluded.updated_at`);
     for (const m of members?.members || []) {
       const c = car.get(m.name) || {};
@@ -82,7 +84,7 @@ export function outcome(goalsFor, goalsAgainst, dnfWinnerEaId, myEaId) {
 }
 
 function saveMatches(club, list, matchType) {
-  let inserted = 0;
+  const inserted = [];
   const insM = db.prepare(`INSERT OR IGNORE INTO matches (edition, platform, ea_match_id, match_type, played_at, home_ea_id, away_ea_id,
     home_club_id, away_club_id, home_name, away_name, home_crest, away_crest, home_goals, away_goals, is_dnf, dnf_winner_ea_id, raw_json)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -107,8 +109,8 @@ function saveMatches(club, list, matchType) {
         cleanName(H.details?.name), cleanName(A.details?.name), H.details?.customKit?.crestAssetId || null,
         A.details?.customKit?.crestAssetId || null, int(H.goals), int(A.goals), dnfWinner ? 1 : 0, dnfWinner, JSON.stringify(m));
       if (!res.changes) continue;
-      inserted++;
       const matchId = res.lastInsertRowid;
+      inserted.push(Number(matchId));
       for (const cid of ids) {
         for (const p of Object.values(m.players?.[cid] || {})) {
           insP.run(matchId, cid, p.playername, p.pos || null, num(p.rating), int(p.goals), int(p.assists), int(p.shots),
@@ -142,6 +144,8 @@ async function doSync(club) {
   const { platform, ea_club_id: id } = club;
   const errors = [];
   let newMatches = 0;
+  const newIds = [];
+  const firstSync = !club.last_synced_at;
   const step = async (label, fn) => {
     try { return await fn(); } catch (e) {
       errors.push(`${label}: ${e.message}`);
@@ -164,12 +168,13 @@ async function doSync(club) {
     if (members) saveMembers(club, members, career);
     for (const t of MATCH_TYPES) {
       const list = await step(t, () => ea.matches(platform, id, t));
-      if (list) newMatches += saveMatches(club, list, t);
+      if (list) { const ids = saveMatches(club, list, t); newIds.push(...ids); newMatches += ids.length; }
     }
     const po = await step('playoffs', () => ea.playoffs(platform, id));
     if (po) run('UPDATE clubs SET playoff_json=? WHERE id=?', JSON.stringify(po), club.id);
   } catch { /* bloqueio: registra abaixo */ }
   refreshMemberArchetypes(club.id);
+  if (!firstSync && newIds.length) notifyMatches(newIds).catch((e) => console.error('[push]', e.message));
 
   const status = errors.length === 0 ? 'ok' : errors.length >= 6 ? 'error' : 'partial';
   // em erro total não avança last_synced_at: o painel continua mostrando "atualizado há X" real
@@ -306,4 +311,65 @@ export function startCrawler() {
   if (!CRAWL_BUDGET) return;
   setTimeout(() => crawlOpponents(), 90e3);
   setInterval(() => crawlOpponents(), CRAWL_EVERY_MS).unref();
+}
+
+// ---------- notificação de partida nova ----------
+// Para cada lado com clube cadastrado: membros verificados + quem favoritou (com notify_matches=1).
+// Só partidas recentes (até 3 h): importação de histórico antigo não gera push.
+export async function notifyMatches(matchIds) {
+  for (const id of matchIds) {
+    const m = one('SELECT * FROM matches WHERE id=?', id);
+    if (!m || Date.now() / 1000 - m.played_at > 3 * 3600) continue;
+    for (const side of ['home', 'away']) {
+      const clubId = m[`${side}_club_id`];
+      if (!clubId) continue;
+      const myEa = m[`${side}_ea_id`], other = side === 'home' ? 'away' : 'home';
+      const gf = m[`${side}_goals`], ga = m[`${other}_goals`];
+      const res = outcome(gf, ga, m.dnf_winner_ea_id, myEa);
+      const players = all('SELECT gamertag, rating, mom, goals FROM match_player_stats WHERE match_id=? AND ea_club_id=? ORDER BY rating DESC', id, myEa);
+      const users = all(`SELECT id FROM users WHERE notify_matches=1 AND (
+          (club_id=? AND club_link_status='verified') OR id IN (SELECT user_id FROM favorites WHERE club_id=?))`, clubId, clubId).map((u) => u.id);
+      if (!users.length) continue;
+      const word = { W: 'Vitória', D: 'Empate', L: 'Derrota' }[res];
+      await sendToUsers(users, {
+        title: `${{ W: '✅', D: '🟨', L: '❌' }[res]} ${m[`${side}_name`]} ${gf}–${ga} ${m[`${other}_name`]}`,
+        body: `${word}${m.is_dnf ? ' (DNF)' : ''} · ` + (players.slice(0, 5).map((p) => `${p.mom ? '⭐' : ''}${p.gamertag} ${Number(p.rating).toFixed(1)}${p.goals ? ` (${p.goals}⚽)` : ''}`).join(' · ') || 'toque para ver a súmula'),
+        url: `/clube/${clubId}?tab=partidas`, tag: `match-${id}-${side}`,
+      });
+    }
+  }
+}
+
+// ---------- modo jogo ("Estamos jogando agora") ----------
+// Clube em modo jogo é consultado a cada LIVE_EVERY_S (só partidas, cache curto) até live_until.
+export const LIVE_MAX = Number(process.env.LIVE_MAX || 8);
+export const LIVE_HOURS = 3;
+const LIVE_EVERY_S = 90;
+export function startLive() {
+  let busy = false;
+  setInterval(async () => {
+    if (busy || !eaAvailable()) return;
+    busy = true;
+    try {
+      const due = all(`SELECT * FROM clubs WHERE live_until > unixepoch() AND (live_polled_at IS NULL OR live_polled_at < unixepoch() - ?)
+        ORDER BY live_polled_at NULLS FIRST LIMIT ?`, LIVE_EVERY_S, LIVE_MAX);
+      for (const club of due) {
+        if (!eaAvailable() || running.has(club.id)) continue;
+        run('UPDATE clubs SET live_polled_at=unixepoch() WHERE id=?', club.id);
+        const ids = [];
+        for (const t of MATCH_TYPES) {
+          try { ids.push(...saveMatches(club, await ea.matchesLive(club.platform, club.ea_club_id, t), t)); }
+          catch (e) { if (e.code === 'blocked') break; }
+        }
+        if (ids.length) {
+          // nota e números da temporada mudaram: atualiza o elenco (1 chamada) e avisa
+          try { const mem = await ea.members(club.platform, club.ea_club_id); if (mem) saveMembers(club, mem, null); } catch {}
+          refreshMemberArchetypes(club.id);
+          await notifyMatches(ids);
+          console.log(`[modo jogo] ${club.name}: ${ids.length} partida(s) nova(s)`);
+        }
+      }
+    } catch (e) { console.error('[modo jogo]', e.message); }
+    finally { busy = false; }
+  }, 30e3).unref();
 }
