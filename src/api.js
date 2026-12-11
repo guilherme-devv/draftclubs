@@ -137,18 +137,52 @@ function mapSearch(list, platform) {
   });
 }
 
+// Busca de clubes. A busca da EA é por prefixo, devolve no máx. ~10 clubes (não necessariamente os mais
+// relevantes) e diferencia espaços ("Tropa do goti" ≠ "Tropa  do goti"). Por isso combinamos:
+// ID numérico · EA geral + temporada (texto digitado e com espaços colapsados) · base local (substring) ·
+// gamertag de jogador já indexado · e, sem nada, a outra plataforma.
 api.get('/clubs/search', wrap(async (req, res) => {
-  const q = str(req.query.q, 40);
+  const raw = String(req.query.q ?? '').slice(0, 40).trim();
   const platform = platformOf(req.query.platform);
-  if (!q || q.length < 2) return bad(res, 'Digite pelo menos 2 letras.');
-  try {
-    const list = await ea.searchClubs(platform, q);
-    res.json({ source: 'ea', results: mapSearch(list, platform) });
-  } catch (e) {
-    if (!(e instanceof EaError)) throw e;
-    const rows = all(`SELECT * FROM clubs WHERE platform=? AND edition=? AND name LIKE ? ORDER BY games DESC NULLS LAST LIMIT 30`, platform, EDITION, `%${q}%`);
-    res.json({ source: 'local', warning: e.message, results: rows.map((c) => ({ ...clubCard(c) })) });
+  if (raw.length < 2) return bad(res, 'Digite pelo menos 2 letras.');
+  const norm = raw.replace(/\s+/g, ' ');
+  const found = new Map();
+  const add = (c, extra = {}) => { const k = `${c.platform}:${c.eaClubId}`; if (!found.has(k)) found.set(k, { ...c, ...extra }); };
+  let warning = null, eaOk = false;
+
+  if (/^\d{3,12}$/.test(raw)) {
+    const local = one('SELECT * FROM clubs WHERE edition=? AND platform=? AND ea_club_id=?', EDITION, platform, raw);
+    if (local) add(clubCard(local), { exact: true });
+    else {
+      try { const info = await ea.info(platform, raw); if (info?.[raw]) add({ eaClubId: raw, id: null, platform, name: cleanName(info[raw].name), crest: info[raw].customKit?.crestAssetId || null }, { exact: true }); eaOk = true; }
+      catch (e) { if (!(e instanceof EaError)) throw e; }
+    }
   }
+  outer: for (const v of [...new Set([raw, norm])]) {
+    for (const fn of [ea.searchClubs, ea.searchClubsSeason]) {
+      try { mapSearch(await fn(platform, v), platform).forEach((c) => add(c)); eaOk = true; }
+      catch (e) {
+        if (!(e instanceof EaError)) throw e;
+        warning = e.message;
+        if (e.code === 'blocked') break outer;
+      }
+    }
+  }
+  for (const c of all(`SELECT * FROM clubs WHERE platform=? AND edition=? AND name LIKE ? ORDER BY games DESC NULLS LAST LIMIT 20`, platform, EDITION, `%${norm}%`)) add(clubCard(c));
+  for (const c of all(`SELECT c.*, cm.gamertag tag FROM club_members cm JOIN clubs c ON c.id=cm.club_id
+      WHERE c.platform=? AND c.edition=? AND cm.active=1 AND (cm.gamertag LIKE ? OR cm.pro_name LIKE ?) ORDER BY cm.games DESC LIMIT 10`,
+    platform, EDITION, `%${norm}%`, `%${norm}%`)) add(clubCard(c), { viaPlayer: c.tag });
+
+  let otherPlatform = null;
+  if (!found.size && eaOk) {
+    const other = platform === 'nx' ? 'common-gen5' : 'nx';
+    try { const r = mapSearch(await ea.searchClubs(other, raw), other); if (r.length) { otherPlatform = other; r.forEach((c) => add(c)); } } catch {}
+  }
+  const key = (n) => String(n || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+  const qk = key(raw);
+  const results = [...found.values()].sort((a, b) =>
+    (key(b.name) === qk) - (key(a.name) === qk) || (key(b.name).startsWith(qk)) - (key(a.name).startsWith(qk)) || (b.games || 0) - (a.games || 0));
+  res.json({ source: eaOk ? 'ea' : 'local', warning: eaOk ? null : warning, otherPlatform, results: results.slice(0, 40) });
 }));
 
 api.get('/rankings', wrap(async (req, res) => {

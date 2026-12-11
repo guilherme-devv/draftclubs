@@ -248,6 +248,7 @@ function clubItem(c) {
   return `<div class="item" data-club='${esc(JSON.stringify({ id: c.id, eaClubId: c.eaClubId, platform: c.platform, division: c.division }))}'>
     ${crest(c.crest, c.name)}
     <div class="grow"><div class="t ellipsis">${c.rank ? `<span class="mut">${c.rank}.</span> ` : ''}${esc(c.name)}</div>
+      ${c.viaPlayer ? `<div class="small" style="color:var(--acc2)">jogador ${esc(c.viaPlayer)}</div>` : ''}
       <div class="small mut">${c.division ? `Div. ${c.division} · ` : ''}${c.wins ?? 0}V ${c.ties ?? 0}E ${c.losses ?? 0}D${c.skillRating ? ` · SR ${c.skillRating}` : ''}</div></div>
     <span class="mut arrow">›</span></div>`;
 }
@@ -314,7 +315,7 @@ const searchIcon = '<svg viewBox="0 0 24 24"><path d="M10.5 3a7.5 7.5 0 0 1 5.9 
 async function searchClubs(body, q) {
   const plat = q.get('plat') || 'common-gen5';
   body.innerHTML = `
-    <form class="search" id="f">${searchIcon}<input name="q" placeholder="Nome do clube" value="${esc(q.get('q') || '')}" autocomplete="off" enterkeyhint="search"></form>
+    <form class="search" id="f">${searchIcon}<input name="q" placeholder="Nome do clube, ID ou gamertag de um jogador" value="${esc(q.get('q') || '')}" autocomplete="off" enterkeyhint="search"></form>
     <div class="chips" style="margin-top:8px">${Object.entries(PLAT).map(([k, v]) => `<button class="chip ${k === plat ? 'on' : ''}" data-plat="${k}">${v}</button>`).join('')}
       <button class="chip ${q.get('season') === '1' ? 'on' : ''}" data-season>Ranking da temporada</button></div>
     <div id="res" class="list" style="margin-top:8px">${skel(4)}</div>`;
@@ -334,7 +335,13 @@ async function searchClubs(body, q) {
       : await api(`/rankings?platform=${plat}${q.get('season') === '1' ? '&season=1' : ''}`);
     res.innerHTML = (r.warning ? `<div class="card small" style="color:var(--draw)">${esc(r.warning)} — mostrando clubes já salvos.</div>` : '') +
       (term ? '' : `<h3 class="mut small">${q.get('season') === '1' ? 'Top 100 da temporada' : 'Top 100 geral'}</h3>`) +
-      (r.results.map(clubItem).join('') || '<div class="empty">Nenhum clube encontrado com esse nome.</div>');
+      (r.otherPlatform ? `<div class="card small">Nada em ${PLAT[plat]}; achei em <b>${PLAT[r.otherPlatform]}</b>:</div>` : '') +
+      (r.results.map(clubItem).join('') || '<div class="empty">Nenhum clube encontrado.</div>') +
+      (term ? `<div class="card small mut" style="margin-top:8px"><b style="color:var(--tx)">Não achou o seu?</b>
+        <ul style="margin:6px 0 0;padding-left:18px"><li>Digite o <b>nome completo</b>, igual ao jogo: a EA só devolve até 10 clubes por busca, então nomes comuns pela metade nem sempre trazem o seu.</li>
+        <li><b>Espaços contam</b>: “Tropa do goti” e “Tropa&nbsp;&nbsp;do goti” (dois espaços) são clubes diferentes.</li>
+        <li>Busque pela <b>gamertag de um jogador</b> do clube ou pelo <b>ID do clube</b>.</li>
+        <li>Confira a plataforma (Switch é separado) e se o clube já jogou pelo menos uma partida nesta edição.</li></ul></div>` : '');
     bindClubItems(res);
   } catch (e) { res.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   if (!term) $('#f input').focus({ preventScroll: true });
