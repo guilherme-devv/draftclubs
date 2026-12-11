@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import { db, one, all, run, tx } from './db.js';
-import { ea, EDITION, EaError, eaAvailable, int, num, cleanName } from './ea.js';
+import { db, one, all, run, tx, refreshMemberArchetypes } from './db.js';
+import { ea, EDITION, EaError, eaAvailable, eaBusy, int, num, cleanName } from './ea.js';
 
 export const COOLDOWN_MS = 3 * 60e3;          // atualização manual: 1 a cada 3 min por clube
 const STALE_MS = 15 * 60e3;                   // ao abrir, sincroniza em 2º plano se mais velho que isso
@@ -87,8 +87,8 @@ function saveMatches(club, list, matchType) {
     home_club_id, away_club_id, home_name, away_name, home_crest, away_crest, home_goals, away_goals, is_dnf, dnf_winner_ea_id, raw_json)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const insP = db.prepare(`INSERT OR IGNORE INTO match_player_stats (match_id, ea_club_id, gamertag, pos, rating, goals, assists, shots,
-    passes_made, pass_attempts, tackles_made, tackle_attempts, saves, goals_conceded, clean_sheet, mom, red_cards, seconds_played)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    passes_made, pass_attempts, tackles_made, tackle_attempts, saves, goals_conceded, clean_sheet, mom, red_cards, seconds_played, archetype_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const clubIdByEa = db.prepare('SELECT id FROM clubs WHERE edition=? AND platform=? AND ea_club_id=?');
   tx(() => {
     for (const m of Array.isArray(list) ? list : []) {
@@ -113,7 +113,8 @@ function saveMatches(club, list, matchType) {
         for (const p of Object.values(m.players?.[cid] || {})) {
           insP.run(matchId, cid, p.playername, p.pos || null, num(p.rating), int(p.goals), int(p.assists), int(p.shots),
             int(p.passesmade), int(p.passattempts), int(p.tacklesmade), int(p.tackleattempts), int(p.saves),
-            int(p.goalsconceded), int(p.cleansheetsany), int(p.mom), int(p.redcards), int(p.secondsPlayed));
+            int(p.goalsconceded), int(p.cleansheetsany), int(p.mom), int(p.redcards), int(p.secondsPlayed),
+            p.archetypeid == null || p.archetypeid === '' ? null : int(p.archetypeid));
         }
       }
     }
@@ -168,13 +169,14 @@ async function doSync(club) {
     const po = await step('playoffs', () => ea.playoffs(platform, id));
     if (po) run('UPDATE clubs SET playoff_json=? WHERE id=?', JSON.stringify(po), club.id);
   } catch { /* bloqueio: registra abaixo */ }
+  refreshMemberArchetypes(club.id);
 
   const status = errors.length === 0 ? 'ok' : errors.length >= 6 ? 'error' : 'partial';
   // em erro total não avança last_synced_at: o painel continua mostrando "atualizado há X" real
   if (status === 'error') {
     run('UPDATE clubs SET last_sync_status=?, last_sync_error=? WHERE id=?', status, errors.join(' | ').slice(0, 500), club.id);
   } else {
-    run('UPDATE clubs SET last_synced_at=unixepoch(), last_sync_status=?, last_sync_error=? WHERE id=?',
+    run('UPDATE clubs SET last_synced_at=unixepoch(), roster_synced_at=unixepoch(), discovered=0, last_sync_status=?, last_sync_error=? WHERE id=?',
       status, errors.length ? errors.join(' | ').slice(0, 500) : null, club.id);
   }
   return { status, errors, newMatches };
@@ -226,4 +228,82 @@ export function startWorker() {
   };
   setTimeout(round, 30e3);
   setInterval(round, WORKER_EVERY_MS).unref();
+}
+
+// ---------- crawler de elencos adversários ----------
+// Cada partida salva traz o ID do adversário. Baixamos o elenco desses clubes (resumo + elenco = 2 chamadas)
+// para a busca de jogadores achar quem ainda não foi aberto no app. A base cresce pela rede de quem joga contra quem.
+// Prioridade baixa: espera qualquer chamada de usuário/coletor principal terminar e pausa entre clubes.
+const CRAWL_EVERY_MS = 10 * 60e3;
+const CRAWL_BUDGET = Number(process.env.CRAWL_BUDGET || 15);   // clubes por rodada (0 = desligado)
+const ROSTER_MAX_AGE_S = 7 * 86400;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const crawlState = { lastRunAt: null, lastAdded: 0, lastRefreshed: 0, totalAdded: 0, running: false };
+
+function linkClubMatches(club) {
+  run('UPDATE matches SET home_club_id=? WHERE home_ea_id=? AND platform=? AND edition=? AND home_club_id IS NULL', club.id, club.ea_club_id, club.platform, club.edition);
+  run('UPDATE matches SET away_club_id=? WHERE away_ea_id=? AND platform=? AND edition=? AND away_club_id IS NULL', club.id, club.ea_club_id, club.platform, club.edition);
+}
+async function waitTurn() {
+  for (let i = 0; i < 60 && (eaBusy() || running.size > 0); i++) await sleep(2000);
+  await sleep(2500);
+}
+async function crawlRoster(club) {
+  await waitTurn();
+  if (!eaAvailable()) throw new EaError('pausado', 'blocked');
+  const overall = await ea.overall(club.platform, club.ea_club_id, { low: true }).catch((e) => { if (e.code === 'blocked') throw e; return null; });
+  if (Array.isArray(overall) && overall[0]) saveOverall(club, overall[0]);
+  await waitTurn();
+  if (!eaAvailable()) throw new EaError('pausado', 'blocked');
+  const members = await ea.members(club.platform, club.ea_club_id, { low: true });
+  // sem career: mantém o que já existir (não zera colunas de carreira)
+  const prev = new Map(all('SELECT gamertag, career_games g, career_goals go, career_assists a, career_motm m, career_rating r FROM club_members WHERE club_id=?', club.id)
+    .map((r) => [r.gamertag, { gamesPlayed: r.g, goals: r.go, assists: r.a, manOfTheMatch: r.m, ratingAve: r.r, name: r.gamertag }]));
+  saveMembers(club, members, { members: [...prev.values()].filter((c) => c.gamesPlayed != null) });
+  refreshMemberArchetypes(club.id);
+  run('UPDATE clubs SET roster_synced_at=unixepoch() WHERE id=?', club.id);
+}
+
+export async function crawlOpponents(budget = CRAWL_BUDGET) {
+  if (!budget || crawlState.running || !eaAvailable()) return;
+  crawlState.running = true;
+  let added = 0, refreshed = 0;
+  try {
+    // 1) adversários ainda sem cadastro: os que mais aparecem e mais recentes primeiro
+    const fresh = all(`WITH opp AS (
+        SELECT platform, home_ea_id ea, played_at, id FROM matches WHERE edition=? AND home_club_id IS NULL
+        UNION ALL SELECT platform, away_ea_id, played_at, id FROM matches WHERE edition=? AND away_club_id IS NULL)
+      SELECT platform, ea, COUNT(*) n, MAX(played_at) last, MAX(id) mid FROM opp GROUP BY platform, ea ORDER BY n DESC, last DESC LIMIT ?`,
+      EDITION, EDITION, budget);
+    for (const o of fresh) {
+      if (!eaAvailable()) break;
+      const raw = JSON.parse(one('SELECT raw_json FROM matches WHERE id=?', o.mid)?.raw_json || '{}');
+      const details = raw.clubs?.[o.ea]?.details;
+      if (!details?.name) continue;
+      const club = upsertClubFromInfo(o.platform, { ...details, clubId: o.ea });
+      run('UPDATE clubs SET discovered=1 WHERE id=? AND last_synced_at IS NULL', club.id);
+      linkClubMatches(club);
+      try { await crawlRoster(club); added++; } catch (e) { if (e.code === 'blocked') break; }
+    }
+    // 2) com a sobra do orçamento, renova elencos descobertos com mais de 7 dias
+    const left = budget - fresh.length;
+    if (left > 0 && eaAvailable()) {
+      const stale = all(`SELECT * FROM clubs WHERE edition=? AND discovered=1 AND (roster_synced_at IS NULL OR roster_synced_at < unixepoch() - ?)
+        ORDER BY roster_synced_at NULLS FIRST LIMIT ?`, EDITION, ROSTER_MAX_AGE_S, left);
+      for (const c of stale) {
+        if (!eaAvailable()) break;
+        try { await crawlRoster(c); refreshed++; } catch (e) { if (e.code === 'blocked') break; }
+      }
+    }
+  } catch (e) { console.error('[crawler]', e.message); }
+  finally {
+    crawlState.running = false;
+    Object.assign(crawlState, { lastRunAt: Date.now(), lastAdded: added, lastRefreshed: refreshed, totalAdded: crawlState.totalAdded + added });
+    if (added || refreshed) console.log(`[crawler] ${added} elenco(s) novo(s), ${refreshed} renovado(s)`);
+  }
+}
+export function startCrawler() {
+  if (!CRAWL_BUDGET) return;
+  setTimeout(() => crawlOpponents(), 90e3);
+  setInterval(() => crawlOpponents(), CRAWL_EVERY_MS).unref();
 }

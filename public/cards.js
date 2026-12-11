@@ -82,10 +82,17 @@ export async function playerCard(p) {
   x.fillStyle = '#2dd4a7'; x.font = `800 52px ${FONT}`; x.fillText(p.pos || '—', W / 2 - 150, 774);
   x.fillStyle = 'rgba(184,245,61,.14)'; roundRect(x, W / 2 - 20, 710, 270, 90, 20); x.fill();
   x.fillStyle = ACC; x.fillText(`★ ${f1(p.rating)}`, W / 2 + 115, 774);
+  const sub = [p.archName && `◆ ${p.archName}`, p.user?.buildName, p.overall && `OVR ${p.overall}`].filter(Boolean).join('   ·   ');
+  if (sub) { x.fillStyle = '#2dd4a7'; x.font = `700 36px ${FONT}`; x.textAlign = 'center'; x.fillText(sub, W / 2, 850); }
   const bw = 290, gap = 30, X0 = (W - (bw * 3 + gap * 2)) / 2;
   const boxes = [[p.games, 'Jogos'], [p.goals, 'Gols'], [p.assists, 'Assist.'], [`${p.passRate ?? 0}%`, 'Passe'], [p.motm, 'MOTM'], [`${p.winRate ?? 0}%`, 'Vitórias']];
-  boxes.forEach(([v, l], i) => statBox(x, X0 + (i % 3) * (bw + gap), 860 + Math.floor(i / 3) * 220, bw, 190, String(v ?? 0), l));
-  radar(x, W / 2, 1520, 230, [{ axes: p.radar, color: ACC }]);
+  boxes.forEach(([v, l], i) => statBox(x, X0 + (i % 3) * (bw + gap), 900 + Math.floor(i / 3) * 210, bw, 180, String(v ?? 0), l));
+  const at = p.user?.attrs || {};
+  const keys = (p.attrKeys || []).map(([k]) => k);
+  if (keys.length && keys.every((k) => at[k])) {
+    // atributos declarados: hexágono estilo carta
+    radar(x, W / 2, 1560, 210, [{ axes: Object.fromEntries(keys.map((k) => [`${k} ${at[k]}`, at[k]])), color: ACC }]);
+  } else radar(x, W / 2, 1560, 210, [{ axes: p.radar, color: ACC }]);
   footer(x);
   return c;
 }

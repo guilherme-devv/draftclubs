@@ -153,3 +153,21 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .days .chip { text-align: center; padding: 8px 0; }
 @media (min-width: 700px) { .view { padding-top: 22px; } }
 .sheet[hidden], .toast[hidden] { display: none; }
+/* v2: formulário "Meu jogador" + build */
+.g { display: grid; gap: 10px; }
+.g2 { grid-template-columns: 1fr 1fr; } .g3 { grid-template-columns: repeat(3, 1fr); } .g4 { grid-template-columns: 2fr 1fr 1fr 1fr; }
+.g6 { grid-template-columns: repeat(6, 1fr); gap: 6px; }
+@media (max-width: 480px) { .g3 { grid-template-columns: 1fr 1fr; } .g4 { grid-template-columns: 1fr 1fr; } .g6 { grid-template-columns: repeat(3, 1fr); } }
+.g .field { margin-bottom: 0; }
+.attr-in { text-align: center; }
+.attr-in input { text-align: center; font-weight: 700; font-size: 17px; padding: 10px 4px; }
+.attr-in span { display: block; font-size: 11.5px; color: var(--mut); margin-top: 4px; letter-spacing: .5px; }
+.sec-title { font-size: 13px; color: var(--mut); margin: 14px 0 6px; }
+.chip.plus { background: rgba(251, 191, 36, .14); border-color: var(--draw); color: var(--draw); font-weight: 700; }
+.attrs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; }
+.attr { display: grid; grid-template-columns: 34px 1fr 28px; align-items: center; gap: 8px; font-size: 12.5px; }
+.attr .bar { height: 7px; border-radius: 4px; background: var(--bg2); overflow: hidden; }
+.attr .bar i { display: block; height: 100%; border-radius: 4px; }
+.attr b { text-align: right; }
+.arch { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 7px; background: rgba(45, 212, 167, .12); color: var(--acc2); border: 1px solid rgba(45, 212, 167, .3); }
+.done { color: var(--win); font-size: 12.5px; font-weight: 600; }

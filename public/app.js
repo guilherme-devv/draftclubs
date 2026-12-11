@@ -8,6 +8,26 @@ const S = { me: null, club: null, favorites: [], status: null, chips: ['GOL', 'Z
 const DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const TYPE = { leagueMatch: 'Liga', playoffMatch: 'Playoff', friendlyMatch: 'Amistoso' };
 const STATUS = { looking: 'Procurando clube', open: 'Aberto a propostas', unavailable: 'Indisponível' };
+const CAT = () => S.status?.catalog || { archetypes: {}, buildPresets: [], attrs: [], consoles: { PS5: 'PS5' }, playstyles: {} };
+const posOpts = (cur, optional) => (optional ? '<option value="">—</option>' : '') + S.chips.map((c) => `<option ${cur === c ? 'selected' : ''}>${c}</option>`).join('');
+const archName = (id) => CAT().archetypes[id]?.pt || null;
+const archTag = (id, src) => (archName(id) ? `<span class="arch" title="${esc(CAT().archetypes[id].en)}${src ? ` · ${src}` : ''}">◆ ${esc(archName(id))}</span>` : '');
+const ATTR_COLOR = (v) => (v >= 85 ? '#34d399' : v >= 75 ? '#b8f53d' : v >= 65 ? '#fbbf24' : '#f87171');
+function buildHtml(u, member) {
+  const arch = member?.archetypeId ?? u?.archetypeId;
+  const archSrc = member?.archetypeId ? 'via EA (partidas)' : u?.archetypeId ? 'informado pelo jogador' : '';
+  const ovr = member?.overall ?? u?.ovr, height = member?.height ?? u?.heightCm;
+  const attrs = u?.attrs || {}, ps = u?.playstyles || [];
+  if (!arch && !ovr && !u?.buildName && !Object.keys(attrs).length && !ps.length) return '';
+  return `<h2>Build</h2><div class="card">
+    <div class="row wrap">${archTag(arch, archSrc)}${u?.buildName ? `<span class="badge acc">${esc(u.buildName)}</span>` : ''}
+      ${ovr ? `<span class="badge">OVR ${ovr}</span>` : ''}${height ? `<span class="badge">${height} cm</span>` : ''}${u?.weightKg ? `<span class="badge">${u.weightKg} kg</span>` : ''}</div>
+    ${archSrc ? `<div class="small mut" style="margin-top:6px">Arquétipo ${archSrc}${member?.overall ? ' · OVR e altura via EA' : ''}</div>` : ''}
+    ${Object.keys(attrs).length ? `<div class="attrs" style="margin-top:12px">${CAT().attrs.filter(([k]) => attrs[k]).map(([k, l]) => `<div class="attr" title="${l}"><span class="mut">${k}</span><div class="bar"><i style="width:${attrs[k]}%;background:${ATTR_COLOR(attrs[k])}"></i></div><b>${attrs[k]}</b></div>`).join('')}</div>
+      <div class="small mut" style="margin-top:6px">Atributos informados pelo jogador (a EA não divulga).</div>` : ''}
+    ${ps.length ? `<div class="chips wrap" style="margin-top:10px">${ps.map((p) => `<span class="chip ${p.endsWith('+') ? 'plus' : 'on'}" style="cursor:default">${esc(p)}</span>`).join('')}</div>` : ''}
+  </div>`;
+}
 const PLAT = { 'common-gen5': 'PS5 · Xbox Series · PC', nx: 'Switch' };
 
 // ---------- utils ----------
@@ -304,6 +324,7 @@ async function searchPlayers(body, q) {
       ${filterChips('pos', [['', 'Todas'], ...S.chips.map((c) => [c, c])], f.pos || '')}
       ${filterChips('minRating', [['', 'Qualquer nota'], ['6.5', 'Nota 6.5+'], ['7', '7.0+'], ['7.5', '7.5+'], ['8', '8.0+']], f.minRating || '')}
       ${filterChips('minGames', [['', 'Qualquer nº de jogos'], ['10', '10+ jogos'], ['30', '30+'], ['60', '60+']], f.minGames || '')}
+      ${filterChips('arch', [['', 'Qualquer arquétipo'], ...Object.entries(CAT().archetypes).map(([k, a]) => [k, a.pt])], f.arch || '')}
       ${filterChips('status', [['', 'Todos'], ['looking', 'Procurando clube'], ['open', 'Aberto a propostas']], f.status || '')}
       ${filterChips('at', [['', 'Qualquer horário'], ['14', '14h'], ['18', '18h'], ['20', '20h'], ['21', '21h'], ['22', '22h'], ['23', '23h'], ['0', '0h']], f.at ?? '', 'Joga às')}
     </div>
@@ -322,7 +343,8 @@ function playerItem(p) {
     ${p.kind === 'free' ? `<div class="crest ph" style="background:hsl(${hue(p.gamertag)} 40% 40%)">🆓</div>` : crest(p.crest, p.clubName)}
     <div class="grow"><div class="t ellipsis">${esc(p.gamertag)} ${p.userId ? '<span class="badge ok">conta</span>' : ''}</div>
       <div class="small mut ellipsis">${p.kind === 'free' ? 'Agente livre' : esc(p.clubName)}${p.marketStatus ? ` · <span class="pill-status ${p.marketStatus}">${STATUS[p.marketStatus]}</span>` : ''}
-        ${p.availFrom ? ` · ${p.availFrom}–${p.availTo}` : ''}</div></div>
+        ${p.availFrom ? ` · ${p.availFrom}–${p.availTo}` : ''}</div>
+      ${p.archetypeId || p.buildName ? `<div class="row wrap" style="gap:5px;margin-top:4px">${archTag(p.archetypeId)}${p.buildName ? `<span class="badge">${esc(p.buildName)}</span>` : ''}${p.overall ? `<span class="badge">OVR ${p.overall}</span>` : ''}</div>` : ''}</div>
     <div class="center">${posTag(p.pos)}${p.rating != null ? `<div class="small" style="margin-top:3px"><b>${fmt1(p.rating)}</b> <span class="mut">${p.games}j</span></div>` : ''}</div></a>`;
 }
 
@@ -495,7 +517,7 @@ function memberItem(m, clubId, key) {
   return `<a class="item" href="/jogador/${clubId}/${enc(m.gamertag)}" data-link style="${m.active ? '' : 'opacity:.55'}">
     ${posTag(m.pos)}
     <div class="grow"><div class="t ellipsis">${esc(m.gamertag)} ${m.userId ? '<span class="badge ok">✓</span>' : ''}</div>
-      <div class="small mut ellipsis">${esc(m.proName || '')}${m.overall ? ` · OVR ${m.overall}` : ''} · ${m.games} jogos · ${m.goals}G ${m.assists}A${extra}${m.active ? '' : ' · ex-membro'}</div></div>
+      <div class="small mut ellipsis">${archName(m.archetypeId) ? `<span style="color:var(--acc2)">◆ ${esc(archName(m.archetypeId))}</span> · ` : ''}${[m.proName && esc(m.proName), m.overall && `OVR ${m.overall}`, `${m.games} jogos`, `${m.goals}G ${m.assists}A`].filter(Boolean).join(' · ')}${extra}${m.active ? '' : ' · ex-membro'}</div></div>
     <div class="center"><b style="font-size:18px">${fmt1(m.rating)}</b><div class="small mut">nota</div></div></a>`;
 }
 function linkSheet(d) {
@@ -533,6 +555,7 @@ async function viewPlayer(clubId, tag) {
       <div class="stat"><b>${p.motm}</b><span>Craque (MOTM)</span></div>
       <div class="stat"><b>${per(p.goals + p.assists, p.games)}</b><span>Part. gol/jogo</span></div><div class="stat"><b>${pct(p.winRate)}</b><span>Vitórias</span></div>
       <div class="stat"><b>${p.redCards}</b><span>Vermelhos</span></div></div>
+    ${buildHtml(u, p)}
     <h2>Perfil de jogo <span class="small mut">(normalizado p/ ${{ ATT: 'atacantes', MID: 'meio-campistas', DEF: 'defensores', GK: 'goleiros' }[p.group]})</span></h2>
     ${radarSvg([{ axes: p.radar, color: '#b8f53d' }])}
     <div class="row" style="margin-top:12px">
@@ -545,7 +568,7 @@ async function viewPlayer(clubId, tag) {
         <td><b class="res ${r.result}">${r.gf}–${r.ga}</b></td><td class="n"><b>${fmt1(r.rating)}</b>${r.mom ? '⭐' : ''}</td><td class="n">${r.goals}</td><td class="n">${r.assists}</td></tr>`).join('')}</table></div>` : ''}
     ${p.career ? `<h2>Carreira no clube</h2><p class="small mut">${p.career.games} jogos · ${p.career.goals} gols · ${p.career.assists} assist. · ${p.career.motm} MOTM · nota ${fmt1(p.career.rating)}</p>` : ''}
     ${d.otherClubs.length ? `<h2>Outros clubes</h2><div class="list">${d.otherClubs.map((o) => `<a class="item" href="/jogador/${o.id}/${enc(p.gamertag)}" data-link>${crest(o.crest, o.name, 'sm')}<div class="grow ellipsis">${esc(o.name)}</div><span class="small mut">${o.games}j · ${fmt1(o.rating)}</span></a>`).join('')}</div>` : ''}`;
-  $('#card').onclick = async () => shareCanvas(await playerCard({ ...p, club: d.club }), `${p.gamertag}.png`, 'player_card');
+  $('#card').onclick = async () => shareCanvas(await playerCard({ ...p, club: d.club, user: u, archName: archName(p.archetypeId ?? u?.archetypeId), attrKeys: CAT().attrs }), `${p.gamertag}.png`, 'player_card');
   $('#cmpb').onclick = () => { cmp.add('players', { clubId, gamertag: p.gamertag, clubName: d.club.name, crest: d.club.crest, pos: p.pos }); toast('Adicionado ao comparador'); go('/comparar'); };
   $('#inv')?.addEventListener('click', () => inviteSheet({ toUserId: u?.id, toGamertag: p.gamertag }));
 }
@@ -565,10 +588,11 @@ async function viewUser(id) {
   const d = await api(`/users/${id}`);
   const u = d.user;
   view.innerHTML = `<div class="card"><div class="row">${posTag(u.positions[0])}<div class="grow"><h1 style="margin:0">${esc(u.gamertag || u.name)}</h1>
-      <div class="small mut">${PLAT[u.platform] || ''}${u.region ? ` · ${esc(u.region)}` : ''}</div></div></div>
+      <div class="small mut">${esc(CAT().consoles[u.console] || PLAT[u.platform] || '')}${u.name && u.name !== u.gamertag ? ` · ${esc(u.name)}` : ''}${u.region ? ` · ${esc(u.region)}` : ''}</div></div></div>
     <p class="small"><span class="pill-status ${u.marketStatus}">● ${STATUS[u.marketStatus]}</span>${u.positions.length ? ` · ${u.positions.join(' / ')}` : ''}${u.hasMic ? ' · 🎙️ tem mic' : ''}</p>
     ${u.availFrom ? `<p class="small">🕘 ${u.availDays.map((x) => DAYS[x]).join(' ')} ${u.availFrom}–${u.availTo}</p>` : ''}
     ${u.bio ? `<p class="small" style="white-space:pre-line">${esc(u.bio)}</p>` : ''}</div>
+    ${buildHtml(u, null)}
     ${d.club ? `<a class="item" href="/clube/${d.club.id}" data-link>${crest(d.club.crest, d.club.name)}<div class="grow">${esc(d.club.name)}<div class="small mut">${u.linkStatus === 'verified' ? 'vinculado' : 'vínculo pendente'}</div></div></a>` :
       '<p class="small mut">Agente livre, sem clube vinculado: os números aparecem depois que ele vincular uma gamertag do elenco.</p>'}
     ${d.canInvite ? '<button class="btn block" id="inv" style="margin-top:12px">✉️ Convidar para meu clube</button>' : ''}`;
@@ -686,7 +710,7 @@ async function viewProfile() {
   if (!S.me) return authView();
   const u = S.me;
   const inbox = await api('/me/inbox').catch(() => null);
-  const pos = new Set(u.positions); const days = new Set(u.availDays);
+  const days = new Set(u.availDays);
   view.innerHTML = `
     <h1>Perfil</h1>
     ${S.club ? `<div class="card"><div class="row">${crest(S.club.crest, S.club.name)}<div class="grow"><b>${esc(u.gamertag)}</b>
@@ -695,38 +719,67 @@ async function viewProfile() {
         <button class="btn ghost sm" id="unlink" style="margin-top:6px">Desvincular clube</button></div>`
       : `<div class="card"><b>Vincule sua gamertag</b><p class="small mut">Busque seu clube e toque em “Este é meu clube” para puxar seus números.</p><a class="btn sm" href="/buscar" data-link>Buscar meu clube</a></div>`}
     ${inbox ? inboxHtml(inbox) : ''}
-    <h2>Dados de jogador</h2>
+    <h2 class="row">Meu jogador ${u.profileComplete ? '<span class="done">Perfil completo ✓</span>' : '<span class="small mut">complete para aparecer melhor nas buscas</span>'}</h2>
     <form id="pf" class="card">
-      <div class="field"><label>Nome</label><input name="name" value="${esc(u.name || '')}" maxlength="60"></div>
-      <div class="field"><label>Gamertag / PSN ID</label><input name="gamertag" value="${esc(u.gamertag || '')}" maxlength="40"></div>
-      <div class="field"><label>Plataforma</label><select name="platform">${Object.entries(PLAT).map(([k, v]) => `<option value="${k}" ${u.platform === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-      <div class="field"><label>Posições (até 3, a 1ª é a principal)</label><div class="chips wrap" id="pp">${S.chips.map((c) => `<button type="button" class="chip ${pos.has(c) ? 'on' : ''}" data-p="${c}">${c}</button>`).join('')}</div></div>
+      <div class="g g2">
+        <div class="field"><label>PSN ID / Gamertag *</label><input name="gamertag" value="${esc(u.gamertag || '')}" maxlength="40" required></div>
+        <div class="field"><label>Nome / apelido do jogador</label><input name="name" value="${esc(u.name || '')}" maxlength="60"></div></div>
+      <div class="g g3" style="margin-top:10px">
+        <div class="field"><label>Posição principal</label><select name="pos1">${posOpts(u.positions[0], false)}</select></div>
+        <div class="field"><label>Posição secundária</label><select name="pos2">${posOpts(u.positions[1], true)}</select></div>
+        <div class="field"><label>Plataforma</label><select name="console">${Object.entries(CAT().consoles).map(([k, v]) => `<option value="${k}" ${(u.console || (u.platform === 'nx' ? 'SWITCH' : 'PS5')) === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div></div>
+      <div class="g g4" style="margin-top:10px">
+        <div class="field"><label>Build (ex.: Finalizador, Armador)</label><input name="buildName" id="buildName" value="${esc(u.buildName || '')}" maxlength="40"></div>
+        <div class="field"><label>OVR</label><input name="ovr" type="number" inputmode="numeric" min="40" max="99" value="${u.ovr ?? ''}"></div>
+        <div class="field"><label>Altura (cm)</label><input name="heightCm" type="number" inputmode="numeric" min="150" max="210" value="${u.heightCm ?? ''}"></div>
+        <div class="field"><label>Peso (kg)</label><input name="weightKg" type="number" inputmode="numeric" min="45" max="120" value="${u.weightKg ?? ''}"></div></div>
+      <div class="chips wrap" style="margin-top:8px">${CAT().buildPresets.map((b) => `<button type="button" class="chip ${u.buildName === b ? 'on' : ''}" data-build="${esc(b)}">${esc(b)}</button>`).join('')}</div>
+      <div class="field" style="margin-top:6px"><label>Arquétipo</label><select name="archetypeId"><option value="">—</option>${Object.entries(CAT().archetypes).map(([k, a]) => `<option value="${k}" ${String(u.archetypeId) === k ? 'selected' : ''}>${esc(a.pt)} (${esc(a.en)})</option>`).join('')}</select>
+        <span class="small mut">Se você estiver vinculado a um clube, o arquétipo usado nas partidas vem direto da EA e tem prioridade.</span></div>
+      <div class="sec-title">Atributos principais</div>
+      <div class="g g6">${CAT().attrs.map(([k]) => `<label class="attr-in"><input type="number" inputmode="numeric" min="1" max="99" name="attr_${k}" value="${u.attrs?.[k] ?? ''}"><span>${k}</span></label>`).join('')}</div>
+      <div class="sec-title">PlayStyles <span class="small">(toque 1× = tem · 2× = PlayStyle+ · 3× = remove; até 12)</span></div>
+      <div id="ps">${Object.entries(CAT().playstyles).map(([g, list]) => `<div class="small mut" style="margin:6px 0 4px">${g}</div><div class="chips wrap">${list.map((n) => {
+        const st = u.playstyles.includes(n + '+') ? 'plus' : u.playstyles.includes(n) ? 'on' : '';
+        return `<button type="button" class="chip ${st}" data-ps="${esc(n)}">${esc(n)}${st === 'plus' ? '+' : ''}</button>`; }).join('')}</div>`).join('')}</div>
+      <div class="g g2" style="margin-top:14px">
+        <div class="field"><label>Horários</label><div class="row"><input type="time" name="availFrom" value="${esc(u.availFrom || '')}" aria-label="Das"><span class="mut">às</span><input type="time" name="availTo" value="${esc(u.availTo || '')}" aria-label="Até"></div></div>
+        <div class="field"><label>Fuso / região (ex.: Brasil)</label><input name="region" value="${esc(u.region || '')}" maxlength="60"></div></div>
+      <div class="field" style="margin-top:10px"><label>Dias em que joga</label><div class="days" id="dd">${DAYS.map((d, i) => `<button type="button" class="chip ${days.has(i) ? 'on' : ''}" data-d="${i}">${d}</button>`).join('')}</div></div>
+      <div class="g g2">
+        <div class="field"><label>Discord (usuário)</label><input name="discord" value="${esc(u.discord || '')}" maxlength="60"></div>
+        <div class="field"><label>WhatsApp (com DDD)</label><input name="whatsapp" value="${esc(u.whatsapp || '')}" inputmode="tel" maxlength="30"></div></div>
+      <p class="small mut">Seus contatos só aparecem para quem recebe sua candidatura ou te convida.</p>
       <div class="field"><label>Status no mercado</label><select name="marketStatus">${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${u.marketStatus === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-      <div class="field"><label>Dias em que joga</label><div class="days" id="dd">${DAYS.map((d, i) => `<button type="button" class="chip ${days.has(i) ? 'on' : ''}" data-d="${i}">${d}</button>`).join('')}</div></div>
-      <div class="row"><div class="field grow"><label>Das</label><input type="time" name="availFrom" value="${esc(u.availFrom || '')}"></div><div class="field grow"><label>Até</label><input type="time" name="availTo" value="${esc(u.availTo || '')}"></div></div>
-      <div class="field"><label>Região</label><input name="region" value="${esc(u.region || '')}" placeholder="Ex.: Nordeste / PI" maxlength="60"></div>
-      <label class="row small" style="margin-bottom:12px"><input type="checkbox" name="hasMic" style="width:auto;min-height:0" ${u.hasMic ? 'checked' : ''}> Tenho microfone</label>
-      <div class="field"><label>Discord</label><input name="discord" value="${esc(u.discord || '')}" placeholder="usuario" maxlength="60"></div>
-      <div class="field"><label>WhatsApp</label><input name="whatsapp" value="${esc(u.whatsapp || '')}" placeholder="+55 86 9…" inputmode="tel" maxlength="30"></div>
-      <p class="small mut" style="margin-top:-6px">Seus contatos só aparecem para quem recebe sua candidatura ou te convida.</p>
-      <div class="field"><label>Sobre você</label><textarea name="bio" maxlength="400">${esc(u.bio || '')}</textarea></div>
+      <div class="field"><label>Sobre mim</label><textarea name="bio" maxlength="400">${esc(u.bio || '')}</textarea></div>
+      <label class="row small" style="margin-bottom:14px"><input type="checkbox" name="hasMic" style="width:auto;min-height:0" ${u.hasMic ? 'checked' : ''}> Tenho microfone</label>
       <button class="btn block">Salvar perfil</button>
     </form>
     ${u.isAdmin ? '<h2>Métricas (admin)</h2><div id="kpis" class="kpis">' + skel(2) + '</div>' : ''}
     <button class="btn sec block" id="logout" style="margin-top:18px">Sair</button>
     ${legal}`;
-  const sel = [...u.positions];
-  $$('#pp [data-p]').forEach((b) => b.onclick = () => {
-    const p = b.dataset.p; const i = sel.indexOf(p);
-    if (i >= 0) sel.splice(i, 1); else if (sel.length < 3) sel.push(p); else return toast('Máximo de 3 posições.');
-    b.classList.toggle('on');
+  $$('[data-build]').forEach((b) => b.onclick = () => {
+    $('#buildName').value = b.dataset.build;
+    $$('[data-build]').forEach((x) => x.classList.toggle('on', x === b));
+  });
+  $$('[data-ps]').forEach((b) => b.onclick = () => {
+    const n = b.dataset.ps;
+    if (!b.classList.contains('on') && !b.classList.contains('plus')) {
+      if ($$('#ps .chip.on, #ps .chip.plus').length >= 12) return toast('Máximo de 12 PlayStyles.');
+      b.classList.add('on');
+    } else if (b.classList.contains('on')) { b.classList.replace('on', 'plus'); b.textContent = n + '+'; }
+    else { b.classList.remove('plus'); b.textContent = n; }
   });
   $$('#dd [data-d]').forEach((b) => b.onclick = () => { const d = +b.dataset.d; days.has(d) ? days.delete(d) : days.add(d); b.classList.toggle('on'); });
   $('#pf').onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
-    await tryApi('/me/profile', { method: 'PUT', body: { ...f, hasMic: !!f.hasMic, positions: sel, availDays: [...days].sort() } });
-    toast('Perfil salvo!'); await loadMe();
+    const attrs = {};
+    for (const [k] of CAT().attrs) if (f[`attr_${k}`]) attrs[k] = +f[`attr_${k}`];
+    const playstyles = $$('#ps .chip.on, #ps .chip.plus').map((b) => b.dataset.ps + (b.classList.contains('plus') ? '+' : ''));
+    const positions = [f.pos1, f.pos2].filter((p, i, a) => p && a.indexOf(p) === i);
+    await tryApi('/me/profile', { method: 'PUT', body: { ...f, hasMic: !!f.hasMic, positions, attrs, playstyles, availDays: [...days].sort() } });
+    toast('Perfil salvo!'); await loadMe(); render();
   };
   $('#logout').onclick = async () => { await api('/auth/logout', { method: 'POST' }); await loadMe(); go('/'); };
   $('#unlink')?.addEventListener('click', async () => {

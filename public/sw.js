@@ -1,6 +1,6 @@
 // Service worker: app shell offline + rede primeiro para a API (com cópia de segurança).
-const V = 'pch-v1';
-const SHELL = ['/', '/style.css?v=1', '/app.js?v=1', '/cards.js', '/icon.svg', '/manifest.webmanifest'];
+const V = 'pch-v2';
+const SHELL = ['/', '/style.css?v=2', '/app.js?v=2', '/cards.js', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== V).map((k) => caches.delete(k)))));

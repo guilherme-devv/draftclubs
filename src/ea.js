@@ -57,8 +57,16 @@ function fail(msg, block) {
 }
 
 export function eaAvailable() { return Date.now() >= eaState.blockedUntil; }
+// chamadas de usuário/coletor principal em andamento; o crawler de elencos (low) cede a vez a elas
+let pendingHigh = 0;
+export const eaBusy = () => pendingHigh > 0;
 
-export async function eaGet(path, params, ttlMs = 5 * 60e3) {
+export async function eaGet(path, params, ttlMs = 5 * 60e3, { low = false } = {}) {
+  if (low) return doGet(path, params, ttlMs);
+  pendingHigh++;
+  try { return await doGet(path, params, ttlMs); } finally { pendingHigh--; }
+}
+async function doGet(path, params, ttlMs) {
   const key = path + '?' + new URLSearchParams(params).toString();
   const hit = cache.get(key);
   if (hit && hit.exp > Date.now()) return hit.data;
@@ -104,8 +112,8 @@ export const ea = {
   leaderboard: (platform, season) => eaGet(season ? 'currentSeasonLeaderboard' : 'allTimeLeaderboard', { platform: P(platform) }, 15 * 60e3),
   // clubs/* aceitam só UM id por chamada, apesar do nome plural "clubIds"
   info: (platform, id) => eaGet('clubs/info', { platform: P(platform), clubIds: id }, 2 * 60e3),
-  overall: (platform, id) => eaGet('clubs/overallStats', { platform: P(platform), clubIds: id }, 2 * 60e3),
-  members: (platform, id) => eaGet('members/stats', { platform: P(platform), clubId: id }, 2 * 60e3),
+  overall: (platform, id, o) => eaGet('clubs/overallStats', { platform: P(platform), clubIds: id }, 2 * 60e3, o),
+  members: (platform, id, o) => eaGet('members/stats', { platform: P(platform), clubId: id }, 2 * 60e3, o),
   career: (platform, id) => eaGet('members/career/stats', { platform: P(platform), clubId: id }, 2 * 60e3),
   matches: (platform, id, matchType) => eaGet('clubs/matches', { platform: P(platform), clubIds: id, matchType, maxResultCount: 10 }, 2 * 60e3),
   playoffs: (platform, id) => eaGet('club/playoffAchievements', { platform: P(platform), clubId: id }, 30 * 60e3),

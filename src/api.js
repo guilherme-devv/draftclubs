@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db, one, all, run, DATA_DIR } from './db.js';
 import { ea, eaState, eaAvailable, EaError, EDITION, PLATFORMS, int, num, cleanName } from './ea.js';
-import { syncClub, openClub, maybeBackgroundSync, isSyncing, outcome, COOLDOWN_MS } from './sync.js';
+import { syncClub, openClub, maybeBackgroundSync, isSyncing, outcome, COOLDOWN_MS, crawlState } from './sync.js';
 import { hashPw, checkPw, createSession, destroySession, requireUser, loginLimiter } from './auth.js';
 import { CHIPS, chipOf, codesOf, radar } from './positions.js';
+import { ARCHETYPES, BUILD_PRESETS, ATTRS, CONSOLES, CONSOLE_LABEL, PLAYSTYLES, PLAYSTYLE_SET } from './catalog.js';
 
 export const api = express.Router();
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -33,7 +34,7 @@ function memberOut(m) {
     passRate: m.pass_rate, passesMade: m.passes_made, tacklesMade: m.tackles_made, tackleRate: m.tackle_rate,
     shotRate: m.shot_rate, motm: m.motm, redCards: m.red_cards, cleanSheetsGK: m.clean_sheets_gk, cleanSheetsDef: m.clean_sheets_def,
     career: m.career_games == null ? null : { games: m.career_games, goals: m.career_goals, assists: m.career_assists, motm: m.career_motm, rating: m.career_rating },
-    active: !!m.active, radar: r.axes, group: r.group,
+    active: !!m.active, radar: r.axes, group: r.group, height: m.pro_height, archetypeId: m.archetype_id ?? null,
   };
 }
 function publicUser(u, { contacts = false } = {}) {
@@ -42,7 +43,10 @@ function publicUser(u, { contacts = false } = {}) {
     id: u.id, name: u.name, gamertag: u.gamertag, platform: u.platform, positions: json(u.positions, []),
     region: u.region, availDays: json(u.avail_days, []), availFrom: u.avail_from, availTo: u.avail_to,
     marketStatus: u.market_status, hasMic: !!u.has_mic, bio: u.bio, clubId: u.club_id, linkStatus: u.club_link_status,
+    console: u.console, buildName: u.build_name, ovr: u.ovr, heightCm: u.height_cm, weightKg: u.weight_kg,
+    attrs: json(u.attrs, {}), archetypeId: u.archetype_id, playstyles: json(u.playstyles, []),
   };
+  o.profileComplete = !!(u.gamertag && o.positions.length && u.build_name && Object.keys(o.attrs).length === ATTRS.length && (u.discord || u.whatsapp));
   if (contacts) Object.assign(o, { discord: u.discord, whatsapp: u.whatsapp });
   return o;
 }
@@ -75,6 +79,7 @@ api.get('/status', (_req, res) => {
     clubs: one('SELECT COUNT(*) n FROM clubs').n,
     matches: one('SELECT COUNT(*) n FROM matches').n,
     chips: CHIPS,
+    catalog: { archetypes: ARCHETYPES, buildPresets: BUILD_PRESETS, attrs: ATTRS, consoles: CONSOLE_LABEL, playstyles: PLAYSTYLES },
   });
 });
 
@@ -288,6 +293,7 @@ api.get('/players/search', (req, res) => {
   const platform = req.query.platform ? platformOf(req.query.platform) : null;
   const status = ['looking', 'open'].includes(req.query.status) ? req.query.status : null;
   const at = req.query.at === '' || req.query.at == null ? null : int(req.query.at, null);
+  const arch = ARCHETYPES[req.query.arch] ? int(req.query.arch) : null;
   const onlyUsers = req.query.registered === '1' || !!status || at != null;
 
   const where = ['cm.games >= ?', 'cm.rating >= ?', 'c.edition = ?'];
@@ -302,8 +308,9 @@ api.get('/players/search', (req, res) => {
   }
   if (onlyUsers) where.push('u.id IS NOT NULL');
   if (status) { where.push('u.market_status = ?'); args.push(status); }
+  if (arch) { where.push('COALESCE(cm.archetype_id, u.archetype_id) = ?'); args.push(arch); }
   const rows = all(`SELECT cm.*, c.id cid, c.name club_name, c.crest_asset_id crest, c.platform plat,
-      u.id uid, u.positions upos, u.market_status, u.avail_from, u.avail_to, u.has_mic
+      u.id uid, u.positions upos, u.market_status, u.avail_from, u.avail_to, u.has_mic, u.build_name, u.archetype_id uarch, u.ovr uovr
     FROM club_members cm JOIN clubs c ON c.id=cm.club_id
     LEFT JOIN users u ON u.club_id=cm.club_id AND u.gamertag=cm.gamertag COLLATE NOCASE AND u.club_link_status='verified'
     WHERE ${where.join(' AND ')} AND cm.active=1 ORDER BY (u.id IS NOT NULL) DESC, cm.rating DESC, cm.games DESC LIMIT 120`, ...args);
@@ -312,6 +319,7 @@ api.get('/players/search', (req, res) => {
     gamertag: r.gamertag, pos: chipOf(r.pro_pos, r.favorite_position), games: r.games, rating: r.rating,
     goals: r.goals, assists: r.assists, passRate: r.pass_rate, userId: r.uid || null,
     positions: json(r.upos, []), marketStatus: r.market_status || null, availFrom: r.avail_from, availTo: r.avail_to, hasMic: r.has_mic == null ? null : !!r.has_mic,
+    archetypeId: r.archetype_id ?? r.uarch ?? null, buildName: r.build_name || null, overall: r.pro_overall ?? r.uovr ?? null,
   }));
   if (at != null) results = results.filter((r) => inWindow(r.availFrom, r.availTo, at));
 
@@ -323,10 +331,12 @@ api.get('/players/search', (req, res) => {
     if (platform) { w.push('u.platform = ?'); a.push(platform); }
     if (pos) { w.push('u.positions LIKE ?'); a.push(`%"${pos}"%`); }
     if (status) { w.push('u.market_status = ?'); a.push(status); }
+    if (arch) { w.push('u.archetype_id = ?'); a.push(arch); }
     let free = all(`SELECT * FROM users u WHERE ${w.join(' AND ')} ORDER BY u.last_seen_at DESC LIMIT 40`, ...a);
     if (at != null) free = free.filter((u) => inWindow(u.avail_from, u.avail_to, at));
     results = results.concat(free.map((u) => ({
       kind: 'free', userId: u.id, gamertag: u.gamertag, platform: u.platform, pos: json(u.positions, [])[0] || null,
+      archetypeId: u.archetype_id, buildName: u.build_name, overall: u.ovr,
       positions: json(u.positions, []), marketStatus: u.market_status, availFrom: u.avail_from, availTo: u.avail_to, hasMic: !!u.has_mic,
     })));
   }
@@ -351,13 +361,23 @@ api.put('/me/profile', requireUser, (req, res) => {
   const to = TIME.test(b.availTo || '') ? b.availTo : null;
   const status = ['looking', 'open', 'unavailable'].includes(b.marketStatus) ? b.marketStatus : 'open';
   const gamertag = str(b.gamertag, 40);
+  const consoleKey = CONSOLES[b.console] ? b.console : null;
+  const platform = consoleKey ? CONSOLES[consoleKey] : platformOf(b.platform);
+  const n = (v, lo, hi) => { const x = int(v, NaN); return Number.isFinite(x) && x >= lo && x <= hi ? x : null; };
+  const attrs = {};
+  for (const [k] of ATTRS) { const v = n(b.attrs?.[k], 1, 99); if (v != null) attrs[k] = v; }
+  const playstyles = [...new Set((Array.isArray(b.playstyles) ? b.playstyles : []).map(String)
+    .filter((p) => PLAYSTYLE_SET.has(p.replace(/\+$/, ''))))].slice(0, 12);
   const u = req.user;
   // trocar a gamertag desfaz um vínculo verificado com outra gamertag
   const keepLink = !gamertag || !u.gamertag || gamertag.toLowerCase() === u.gamertag.toLowerCase();
   run(`UPDATE users SET name=?, gamertag=?, platform=?, positions=?, region=?, avail_days=?, avail_from=?, avail_to=?, market_status=?,
-       has_mic=?, discord=?, whatsapp=?, bio=? ${keepLink ? '' : ", club_id=NULL, club_link_status='none'"} WHERE id=?`,
-    str(b.name, 60), gamertag, platformOf(b.platform), JSON.stringify(positions), str(b.region, 60), JSON.stringify(days), from, to,
-    status, b.hasMic ? 1 : 0, str(b.discord, 60), str(b.whatsapp, 30)?.replace(/[^\d+]/g, '') || null, str(b.bio, 400), u.id);
+       has_mic=?, discord=?, whatsapp=?, bio=?, console=?, build_name=?, ovr=?, height_cm=?, weight_kg=?, attrs=?, archetype_id=?, playstyles=?
+       ${keepLink ? '' : ", club_id=NULL, club_link_status='none'"} WHERE id=?`,
+    str(b.name, 60), gamertag, platform, JSON.stringify(positions), str(b.region, 60), JSON.stringify(days), from, to,
+    status, b.hasMic ? 1 : 0, str(b.discord, 60), str(b.whatsapp, 30)?.replace(/[^\d+]/g, '') || null, str(b.bio, 400),
+    consoleKey, str(b.buildName, 40), n(b.ovr, 40, 99), n(b.heightCm, 150, 210), n(b.weightKg, 45, 120), JSON.stringify(attrs),
+    ARCHETYPES[b.archetypeId] ? int(b.archetypeId) : null, JSON.stringify(playstyles), u.id);
   if (!keepLink) run('UPDATE clubs SET captain_user_id=NULL WHERE captain_user_id=?', u.id);
   res.json({ ok: true });
 });
@@ -575,6 +595,7 @@ api.get('/admin/kpis', requireUser, (req, res) => {
     connectionsMonth: one(`SELECT (SELECT COUNT(*) FROM applications WHERE created_at > ${month}) + (SELECT COUNT(*) FROM invites WHERE created_at > ${month}) n`).n,
     retentionD30: d30.n ? (d30.back || 0) / d30.n : null,
     ea: eaState,
+    crawler: { ...crawlState, discoveredClubs: one('SELECT COUNT(*) n FROM clubs WHERE discovered=1').n, playersIndexed: one('SELECT COUNT(*) n FROM club_members WHERE active=1').n },
   });
 });
 

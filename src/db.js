@@ -217,6 +217,46 @@ CREATE TABLE IF NOT EXISTS league_fixtures (
 );
 `);
 
+// ---------- migrações incrementais (ADD COLUMN se faltar) ----------
+function addCols(table, cols) {
+  const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+  for (const [name, def] of cols) if (!have.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+}
+// v2: build do jogador (declarado) + arquétipo (vem da EA nas partidas)
+addCols('users', [
+  ['console', 'TEXT'],              // PS5 | XBOX | PC | SWITCH
+  ['build_name', 'TEXT'],
+  ['ovr', 'INTEGER'], ['height_cm', 'INTEGER'], ['weight_kg', 'INTEGER'],
+  ['attrs', "TEXT NOT NULL DEFAULT '{}'"],   // {"RIT":73,"FIN":68,...}
+  ['archetype_id', 'INTEGER'],
+  ['playstyles', "TEXT NOT NULL DEFAULT '[]'"],
+]);
+addCols('match_player_stats', [['archetype_id', 'INTEGER']]);
+addCols('club_members', [['archetype_id', 'INTEGER']]);
+// v3: elenco descoberto pelo crawler de adversários
+addCols('clubs', [['roster_synced_at', 'INTEGER'], ['discovered', 'INTEGER NOT NULL DEFAULT 0']]);
+// backfill do arquétipo a partir do JSON bruto arquivado (uma vez)
+if (db.prepare('SELECT 1 FROM match_player_stats WHERE archetype_id IS NULL LIMIT 1').get()) {
+  const upd = db.prepare('UPDATE match_player_stats SET archetype_id=? WHERE match_id=? AND ea_club_id=? AND gamertag=?');
+  db.exec('BEGIN');
+  for (const r of db.prepare('SELECT id, raw_json FROM matches').all()) {
+    let m; try { m = JSON.parse(r.raw_json); } catch { continue; }
+    for (const [cid, ps] of Object.entries(m.players || {})) for (const p of Object.values(ps)) {
+      const a = Number(p.archetypeid);
+      if (Number.isFinite(a)) upd.run(a, r.id, cid, p.playername);
+    }
+  }
+  db.exec('COMMIT');
+}
+// arquétipo atual de cada membro = o da partida mais recente
+export function refreshMemberArchetypes(clubId) {
+  db.prepare(`UPDATE club_members SET archetype_id = (
+      SELECT p.archetype_id FROM match_player_stats p JOIN matches m ON m.id=p.match_id JOIN clubs c ON c.id=club_members.club_id
+      WHERE p.ea_club_id=c.ea_club_id AND p.gamertag=club_members.gamertag COLLATE NOCASE AND p.archetype_id IS NOT NULL
+      ORDER BY m.played_at DESC LIMIT 1) ${clubId ? 'WHERE club_id=?' : ''}`).run(...(clubId ? [clubId] : []));
+}
+refreshMemberArchetypes();
+
 export const one = (sql, ...a) => db.prepare(sql).get(...a);
 export const all = (sql, ...a) => db.prepare(sql).all(...a);
 export const run = (sql, ...a) => db.prepare(sql).run(...a);
