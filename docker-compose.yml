@@ -1,7 +1,7 @@
 services:
-  proclubs-hub:
+  draftclubs:
     build: .
-    container_name: proclubs-hub
+    container_name: draftclubs
     restart: unless-stopped
     environment:
       - ADMIN_EMAILS=${ADMIN_EMAILS:-}
@@ -20,3 +20,4 @@ services:
       options: { max-size: "5m", max-file: "2" }
 volumes:
   dados:
+    name: proclubs-hub_dados   # volume original mantido (dados não se perdem)

@@ -1,4 +1,4 @@
-# ProClubs Hub (nome provisório)
+# DraftClubs
 
 MVP do PRD: estatísticas reais e histórico persistido de clubes do modo Clubs, comparador 1v1 com cards
 compartilháveis (9:16) e Mercado da Bola (busca de jogadores, mural de vagas, candidaturas e convites).
@@ -34,9 +34,9 @@ Node 24 + Express + `node:sqlite` (um processo, ~60 MB de RAM) · PWA em JS puro
 ## Rodar
 ```bash
 npm install && npm run dev          # http://localhost:3000
-docker compose up -d --build        # porta 3040
+docker compose up -d --build        # porta 3040 (volume de dados: proclubs-hub_dados)
 ```
 
 ## Deploy (VM prodater 10.10.150.78)
-`git push` na `main` → GitHub Actions publica `ghcr.io/guilherme-devv/proclubs-hub:latest` → cron `*/2` na VM roda
-`deploy/auto-deploy.sh` (log em `/var/tmp/proclubs-hub-deploy.log`). `docker-compose.override.yml` só existe na VM.
+`git push` na `main` → GitHub Actions publica `ghcr.io/guilherme-devv/draftclubs:latest` → cron `*/2` na VM roda
+`deploy/auto-deploy.sh` (log em `/var/tmp/draftclubs-deploy.log`). `docker-compose.override.yml` só existe na VM.

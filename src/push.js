@@ -8,7 +8,7 @@ const FILE = path.resolve(DATA_DIR, 'vapid.json');
 let keys;
 if (fs.existsSync(FILE)) keys = JSON.parse(fs.readFileSync(FILE, 'utf8'));
 else { keys = webpush.generateVAPIDKeys(); fs.writeFileSync(FILE, JSON.stringify(keys), { mode: 0o600 }); }
-webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@proclubshub.invalid', keys.publicKey, keys.privateKey);
+webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@draftclubs.invalid', keys.publicKey, keys.privateKey);
 
 export const vapidPublicKey = keys.publicKey;
 

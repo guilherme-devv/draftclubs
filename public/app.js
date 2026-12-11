@@ -1,4 +1,4 @@
-// ProClubs Hub — SPA sem build. Rotas: / /buscar /clube/:id /jogador/:clubId/:tag /usuario/:id /comparar /perfil
+// DraftClubs — SPA sem build. Rotas: / /buscar /clube/:id /jogador/:clubId/:tag /usuario/:id /comparar /perfil
 import { playerCard, compareCard, matchCard, shareCanvas } from './cards.js';
 
 const $ = (s, el = document) => el.querySelector(s);

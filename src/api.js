@@ -636,7 +636,7 @@ const psnErr = (res, e) => (e instanceof PsnError ? bad(res, e.message, e.code =
 api.post('/me/psn/start', requireUser, (req, res) => {
   if (!psnState.configured) return bad(res, 'Integração PSN ainda não configurada pelo administrador.', 503);
   if (!req.user.gamertag) return bad(res, 'Preencha sua PSN ID no perfil primeiro.');
-  const code = req.user.psn_code || `PCH-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const code = req.user.psn_code || `DC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   run('UPDATE users SET psn_code=? WHERE id=?', code, req.user.id);
   res.json({ code });
 });

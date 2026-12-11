@@ -34,7 +34,7 @@ app.get(/^\/(?!api\/).*/, (_req, res) => {
 });
 
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, () => console.log(`ProClubs Hub ouvindo em :${PORT}`));
+app.listen(PORT, () => console.log(`DraftClubs ouvindo em :${PORT}`));
 if (process.env.DISABLE_WORKER !== '1') { startWorker(); startCrawler(); startLive(); }
 initPsn();
 setInterval(() => run('DELETE FROM sessions WHERE expires_at < unixepoch()'), 6 * 3600e3).unref();

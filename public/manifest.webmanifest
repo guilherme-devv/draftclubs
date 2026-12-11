@@ -1,6 +1,6 @@
 {
-  "name": "ProClubs Hub",
-  "short_name": "ProClubs Hub",
+  "name": "DraftClubs",
+  "short_name": "DraftClubs",
   "description": "Estatísticas, comparador e mercado da bola para o modo Clubs.",
   "start_url": "/",
   "display": "standalone",

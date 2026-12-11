@@ -29,9 +29,9 @@ function base(colorA = '#16362c') {
 }
 function header(x) {
   x.fillStyle = TX; x.font = `700 44px ${FONT}`; x.textAlign = 'left';
-  x.fillText('⚽ ProClubs', 70, 120);
-  const w = x.measureText('⚽ ProClubs ').width;
-  x.fillStyle = ACC; x.fillText('Hub', 70 + w, 120);
+  x.fillText('⚽ Draft', 70, 120);
+  const w = x.measureText('⚽ Draft').width;
+  x.fillStyle = ACC; x.fillText('Clubs', 70 + w, 120);
 }
 function footer(x) {
   x.fillStyle = MUT; x.font = `400 26px ${FONT}`; x.textAlign = 'center';
@@ -163,7 +163,7 @@ export async function shareCanvas(canvas, filename, kind) {
   fetch('/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind }) }).catch(() => {});
   const file = new File([blob], filename, { type: 'image/png' });
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: 'ProClubs Hub' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ files: [file], title: 'DraftClubs' }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = filename; a.click();
