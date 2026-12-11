@@ -1,0 +1,229 @@
+import crypto from 'node:crypto';
+import { db, one, all, run, tx } from './db.js';
+import { ea, EDITION, EaError, eaAvailable, int, num, cleanName } from './ea.js';
+
+export const COOLDOWN_MS = 3 * 60e3;          // atualização manual: 1 a cada 3 min por clube
+const STALE_MS = 15 * 60e3;                   // ao abrir, sincroniza em 2º plano se mais velho que isso
+const WORKER_EVERY_MS = 20 * 60e3;            // rodada do coletor
+const WORKER_MAX_AGE_MS = 30 * 60e3;          // clubes acompanhados mais velhos que isso entram na rodada
+const WORKER_BATCH = Number(process.env.WORKER_BATCH || 25);
+const MATCH_TYPES = ['leagueMatch', 'playoffMatch', 'friendlyMatch'];
+
+const running = new Map(); // club.id -> Promise
+
+// ---------- upsert a partir de payloads da EA ----------
+export function upsertClubFromInfo(platform, info, extra = {}) {
+  const eaId = String(info.clubId ?? extra.clubId);
+  const kit = info.customKit || {};
+  const existing = one('SELECT id FROM clubs WHERE edition=? AND platform=? AND ea_club_id=?', EDITION, platform, eaId);
+  const id = existing?.id || crypto.randomUUID();
+  const name = cleanName(info.name || extra.clubName || eaId);
+  if (existing) {
+    run(`UPDATE clubs SET name=?, crest_asset_id=COALESCE(?,crest_asset_id), team_id=?, region_id=?, stadium=?,
+         kit_color1=?, kit_color2=?, info_json=?, division=COALESCE(?,division) WHERE id=?`,
+      name, kit.crestAssetId || null, int(info.teamId, null), int(info.regionId, null), kit.stadName || null,
+      int(kit.kitColor1, null), int(kit.kitColor2, null), JSON.stringify(info), extra.division ?? null, id);
+  } else {
+    run(`INSERT INTO clubs (id, lineage_id, edition, platform, ea_club_id, name, crest_asset_id, team_id, region_id, stadium,
+         kit_color1, kit_color2, info_json, division) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, id, EDITION, platform, eaId, name, kit.crestAssetId || null, int(info.teamId, null), int(info.regionId, null),
+      kit.stadName || null, int(kit.kitColor1, null), int(kit.kitColor2, null), JSON.stringify(info), extra.division ?? null);
+  }
+  return one('SELECT * FROM clubs WHERE id=?', id);
+}
+
+function saveOverall(club, o) {
+  run(`UPDATE clubs SET skill_rating=?, games=?, wins=?, ties=?, losses=?, goals=?, goals_against=?, win_streak=?,
+       unbeaten_streak=?, promotions=?, relegations=?, best_division=COALESCE(?,best_division), overall_json=? WHERE id=?`,
+    int(o.skillRating, null), int(o.gamesPlayed), int(o.wins), int(o.ties), int(o.losses), int(o.goals), int(o.goalsAgainst),
+    int(o.wstreak), int(o.unbeatenstreak), int(o.promotions), int(o.relegations),
+    o.bestDivision == null ? null : int(o.bestDivision), JSON.stringify(o), club.id);
+}
+
+function saveMembers(club, members, career) {
+  const now = Math.floor(Date.now() / 1000);
+  const car = new Map((career?.members || []).map((m) => [m.name, m]));
+  tx(() => {
+    run('UPDATE club_members SET active=0 WHERE club_id=?', club.id);
+    const st = db.prepare(`INSERT INTO club_members (club_id, gamertag, pro_name, pro_pos, pro_overall, pro_height, pro_nationality,
+      favorite_position, games, win_rate, goals, assists, rating, shot_rate, passes_made, pass_rate, tackles_made, tackle_rate,
+      clean_sheets_gk, clean_sheets_def, motm, red_cards, career_games, career_goals, career_assists, career_motm, career_rating,
+      active, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
+      ON CONFLICT(club_id, gamertag) DO UPDATE SET pro_name=excluded.pro_name, pro_pos=excluded.pro_pos,
+      pro_overall=excluded.pro_overall, pro_height=excluded.pro_height, pro_nationality=excluded.pro_nationality,
+      favorite_position=excluded.favorite_position, games=excluded.games, win_rate=excluded.win_rate, goals=excluded.goals,
+      assists=excluded.assists, rating=excluded.rating, shot_rate=excluded.shot_rate, passes_made=excluded.passes_made,
+      pass_rate=excluded.pass_rate, tackles_made=excluded.tackles_made, tackle_rate=excluded.tackle_rate,
+      clean_sheets_gk=excluded.clean_sheets_gk, clean_sheets_def=excluded.clean_sheets_def, motm=excluded.motm,
+      red_cards=excluded.red_cards, career_games=excluded.career_games, career_goals=excluded.career_goals,
+      career_assists=excluded.career_assists, career_motm=excluded.career_motm, career_rating=excluded.career_rating,
+      active=1, updated_at=excluded.updated_at`);
+    for (const m of members?.members || []) {
+      const c = car.get(m.name) || {};
+      st.run(club.id, m.name, m.proName || null, m.proPos === '' ? null : int(m.proPos, null), int(m.proOverall, null),
+        int(m.proHeight, null), int(m.proNationality, null), m.favoritePosition || null, int(m.gamesPlayed), int(m.winRate),
+        int(m.goals), int(m.assists), num(m.ratingAve), int(m.shotSuccessRate), int(m.passesMade), int(m.passSuccessRate),
+        int(m.tacklesMade), int(m.tackleSuccessRate), int(m.cleanSheetsGK), int(m.cleanSheetsDef), int(m.manOfTheMatch),
+        int(m.redCards), c.gamesPlayed == null ? null : int(c.gamesPlayed), c.goals == null ? null : int(c.goals),
+        c.assists == null ? null : int(c.assists), c.manOfTheMatch == null ? null : int(c.manOfTheMatch),
+        c.ratingAve == null ? null : num(c.ratingAve), now);
+    }
+  });
+}
+
+// Resultado de uma partida do ponto de vista de um clube.
+// Amistosos vêm com wins/ties/losses/result zerados: o vencedor sai da comparação de gols.
+// Liga: 1=vitória, 2=derrota, 4=empate, 16385=vitória por DNF do adversário, 10=derrota por DNF.
+export function outcome(goalsFor, goalsAgainst, dnfWinnerEaId, myEaId) {
+  if (dnfWinnerEaId) return dnfWinnerEaId === String(myEaId) ? 'W' : 'L';
+  if (goalsFor > goalsAgainst) return 'W';
+  if (goalsFor < goalsAgainst) return 'L';
+  return 'D';
+}
+
+function saveMatches(club, list, matchType) {
+  let inserted = 0;
+  const insM = db.prepare(`INSERT OR IGNORE INTO matches (edition, platform, ea_match_id, match_type, played_at, home_ea_id, away_ea_id,
+    home_club_id, away_club_id, home_name, away_name, home_crest, away_crest, home_goals, away_goals, is_dnf, dnf_winner_ea_id, raw_json)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const insP = db.prepare(`INSERT OR IGNORE INTO match_player_stats (match_id, ea_club_id, gamertag, pos, rating, goals, assists, shots,
+    passes_made, pass_attempts, tackles_made, tackle_attempts, saves, goals_conceded, clean_sheet, mom, red_cards, seconds_played)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const clubIdByEa = db.prepare('SELECT id FROM clubs WHERE edition=? AND platform=? AND ea_club_id=?');
+  tx(() => {
+    for (const m of Array.isArray(list) ? list : []) {
+      const ids = Object.keys(m.clubs || {});
+      if (ids.length !== 2 || !m.matchId) continue;
+      const [h, a] = ids;
+      const H = m.clubs[h], A = m.clubs[a];
+      let dnfWinner = null;
+      for (const [id, c] of [[h, H], [a, A]]) {
+        const r = int(c.result);
+        if (int(c.winnerByDnf) === 1 || r === 16385) dnfWinner = id;
+        if (r === 10) dnfWinner = id === h ? a : h;
+      }
+      const res = insM.run(EDITION, club.platform, String(m.matchId), matchType, int(m.timestamp),
+        h, a, clubIdByEa.get(EDITION, club.platform, h)?.id || null, clubIdByEa.get(EDITION, club.platform, a)?.id || null,
+        cleanName(H.details?.name), cleanName(A.details?.name), H.details?.customKit?.crestAssetId || null,
+        A.details?.customKit?.crestAssetId || null, int(H.goals), int(A.goals), dnfWinner ? 1 : 0, dnfWinner, JSON.stringify(m));
+      if (!res.changes) continue;
+      inserted++;
+      const matchId = res.lastInsertRowid;
+      for (const cid of ids) {
+        for (const p of Object.values(m.players?.[cid] || {})) {
+          insP.run(matchId, cid, p.playername, p.pos || null, num(p.rating), int(p.goals), int(p.assists), int(p.shots),
+            int(p.passesmade), int(p.passattempts), int(p.tacklesmade), int(p.tackleattempts), int(p.saves),
+            int(p.goalsconceded), int(p.cleansheetsany), int(p.mom), int(p.redcards), int(p.secondsPlayed));
+        }
+      }
+    }
+    // partidas antigas que ainda não tinham o id interno deste clube
+    run('UPDATE matches SET home_club_id=? WHERE home_ea_id=? AND platform=? AND edition=? AND home_club_id IS NULL', club.id, club.ea_club_id, club.platform, EDITION);
+    run('UPDATE matches SET away_club_id=? WHERE away_ea_id=? AND platform=? AND edition=? AND away_club_id IS NULL', club.id, club.ea_club_id, club.platform, EDITION);
+  });
+  return inserted;
+}
+
+// ---------- sincronização completa de um clube ----------
+export function syncClub(club, { force = false } = {}) {
+  if (running.has(club.id)) return running.get(club.id);
+  const age = club.last_synced_at ? Date.now() - club.last_synced_at * 1000 : Infinity;
+  if (!force && age < COOLDOWN_MS) {
+    return Promise.resolve({ skipped: true, retryInMs: COOLDOWN_MS - age });
+  }
+  const p = doSync(club).finally(() => running.delete(club.id));
+  running.set(club.id, p);
+  return p;
+}
+export const isSyncing = (clubId) => running.has(clubId);
+
+async function doSync(club) {
+  const { platform, ea_club_id: id } = club;
+  const errors = [];
+  let newMatches = 0;
+  const step = async (label, fn) => {
+    try { return await fn(); } catch (e) {
+      errors.push(`${label}: ${e.message}`);
+      if (e instanceof EaError && e.code === 'blocked') throw e; // não insiste se a EA bloqueou
+      return null;
+    }
+  };
+  try {
+    const info = await step('info', () => ea.info(platform, id));
+    if (info?.[id]) club = upsertClubFromInfo(platform, info[id]);
+    const overall = await step('overall', () => ea.overall(platform, id));
+    if (Array.isArray(overall) && overall[0]) saveOverall(club, overall[0]);
+    if (club.division == null) {
+      const found = await step('divisão', () => ea.searchClubs(platform, club.name));
+      const me = Array.isArray(found) && found.find((c) => String(c.clubId) === String(id));
+      if (me) run('UPDATE clubs SET division=? WHERE id=?', int(me.currentDivision, null), club.id);
+    }
+    const members = await step('elenco', () => ea.members(platform, id));
+    const career = await step('carreira', () => ea.career(platform, id));
+    if (members) saveMembers(club, members, career);
+    for (const t of MATCH_TYPES) {
+      const list = await step(t, () => ea.matches(platform, id, t));
+      if (list) newMatches += saveMatches(club, list, t);
+    }
+    const po = await step('playoffs', () => ea.playoffs(platform, id));
+    if (po) run('UPDATE clubs SET playoff_json=? WHERE id=?', JSON.stringify(po), club.id);
+  } catch { /* bloqueio: registra abaixo */ }
+
+  const status = errors.length === 0 ? 'ok' : errors.length >= 6 ? 'error' : 'partial';
+  // em erro total não avança last_synced_at: o painel continua mostrando "atualizado há X" real
+  if (status === 'error') {
+    run('UPDATE clubs SET last_sync_status=?, last_sync_error=? WHERE id=?', status, errors.join(' | ').slice(0, 500), club.id);
+  } else {
+    run('UPDATE clubs SET last_synced_at=unixepoch(), last_sync_status=?, last_sync_error=? WHERE id=?',
+      status, errors.length ? errors.join(' | ').slice(0, 500) : null, club.id);
+  }
+  return { status, errors, newMatches };
+}
+
+// Abre (e cria, se preciso) um clube a partir do ID da EA.
+export async function openClub(platform, eaId, extra = {}) {
+  let club = one('SELECT * FROM clubs WHERE edition=? AND platform=? AND ea_club_id=?', EDITION, platform, String(eaId));
+  if (!club) {
+    const info = await ea.info(platform, eaId);
+    const ci = info?.[eaId];
+    if (!ci) throw new EaError('Clube não encontrado na EA', 'notfound', 404);
+    club = upsertClubFromInfo(platform, ci, extra);
+    await syncClub(club, { force: true });
+    club = one('SELECT * FROM clubs WHERE id=?', club.id);
+  } else if (extra.division != null && club.division == null) {
+    run('UPDATE clubs SET division=? WHERE id=?', extra.division, club.id);
+  }
+  return club;
+}
+
+export function maybeBackgroundSync(club) {
+  const age = club.last_synced_at ? Date.now() - club.last_synced_at * 1000 : Infinity;
+  if (age > STALE_MS && eaAvailable() && !running.has(club.id)) syncClub(club).catch(() => {});
+}
+
+// ---------- coletor contínuo (histórico além das 10 partidas da EA) ----------
+// Acompanha: clubes favoritados, clubes com membros vinculados e clubes vistos nos últimos 3 dias.
+export function startWorker() {
+  let busy = false;
+  const round = async () => {
+    if (busy || !eaAvailable()) return;
+    busy = true;
+    try {
+      const cutoff = Math.floor((Date.now() - WORKER_MAX_AGE_MS) / 1000);
+      const list = all(`SELECT c.* FROM clubs c WHERE c.edition=? AND (c.last_synced_at IS NULL OR c.last_synced_at < ?) AND (
+          EXISTS (SELECT 1 FROM favorites f WHERE f.club_id=c.id) OR EXISTS (SELECT 1 FROM users u WHERE u.club_id=c.id)
+          OR c.last_viewed_at > unixepoch() - 3*86400)
+        ORDER BY c.last_synced_at NULLS FIRST LIMIT ?`, EDITION, cutoff, WORKER_BATCH);
+      let n = 0, novas = 0;
+      for (const c of list) {
+        if (!eaAvailable()) break;
+        const r = await syncClub(c, { force: true });
+        n++; novas += r.newMatches || 0;
+      }
+      if (n) console.log(`[coletor] ${n} clube(s) sincronizado(s), ${novas} partida(s) nova(s)`);
+    } catch (e) { console.error('[coletor]', e.message); }
+    finally { busy = false; }
+  };
+  setTimeout(round, 30e3);
+  setInterval(round, WORKER_EVERY_MS).unref();
+}

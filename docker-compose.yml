@@ -1,0 +1,19 @@
+services:
+  proclubs-hub:
+    build: .
+    container_name: proclubs-hub
+    restart: unless-stopped
+    environment:
+      - ADMIN_EMAILS=${ADMIN_EMAILS:-}
+      - EA_EDITION=${EA_EDITION:-fc27}
+    volumes:
+      - dados:/data
+    ports:
+      - "${PORT:-3040}:3000"
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+volumes:
+  dados:
